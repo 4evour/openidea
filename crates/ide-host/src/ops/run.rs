@@ -651,13 +651,17 @@ async fn start_inner(
     }
     let mut config = config;
     let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
-    // A CMake profile's toolchain environment: its script or vcvarsall can take seconds the first time.
-    if super::build::cmake_toolchain_of(&config).is_some() {
+    // A CMake profile's toolchain environment: its script or vcvarsall can take seconds the first
+    // time. A Docker toolchain's launch runs in its container, so the binary it built is there.
+    if let Some(name) = super::build::cmake_toolchain_of(&config).map(|n| n.unwrap_or_default().to_owned()) {
         let mut applied = config.clone();
         let tool_settings = settings.clone();
+        let docker_dir = host.data_dir.clone();
+        let project_root = root.clone();
         config = host
             .blocking(move || {
                 super::build::apply_cmake_toolchain(&mut applied, &tool_settings)?;
+                super::build::wrap_cmake_container(&mut applied, &project_root, &tool_settings, &name, &docker_dir)?;
                 Ok(applied)
             })
             .await?;
@@ -668,7 +672,10 @@ async fn start_inner(
     // Maven home) keeps the launcher that was current then; re-resolving at launch is
     // what makes the setting take effect without reopening the project.
     if config.kind == "maven" {
-        ide_sdk::apply::prepare_maven_run(&mut config, root, &settings);
+        let primary =
+            fallback.as_deref().map(|p| (p, ide_workspace::SettingsStore::load(&host.config_dir, Some(p)).effective()));
+        let primary = primary.as_ref().map(|(p, settings)| (*p, settings));
+        ide_sdk::apply::prepare_maven_run_in(&mut config, root, primary, &settings);
     } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit") {
         ide_sdk::apply::apply_to_run_configs_in(
             std::slice::from_mut(&mut config),
@@ -795,11 +802,14 @@ async fn start_inner(
             })
             .await?;
     }
-    if config.kind == "go" && config.extras.params.get("scope").is_some_and(|s| s == "file") {
+    if config.kind == "go" {
         let root = project.root.clone();
         config = host
             .blocking(move || {
-                ide_run::go::prepare_test_file(&root, &mut config)?;
+                ide_sdk::go::check_run_sdk(&root, &config)?;
+                if config.extras.params.get("scope").is_some_and(|s| s == "file") {
+                    ide_run::go::prepare_test_file(&root, &mut config)?;
+                }
                 Ok(config)
             })
             .await?;

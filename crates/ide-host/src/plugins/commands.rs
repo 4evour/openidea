@@ -93,7 +93,7 @@ pub async fn plugin_run_command(
     result
 }
 
-/// Runs a declared Git menu command with the menu's repository and branch snapshot.
+/// Runs a declared Git menu command with the menu's repository, branch, or commit snapshot.
 #[command(trust = trusted)]
 pub async fn plugin_run_git_command(
     host: &Host,
@@ -256,8 +256,8 @@ pub fn plugin_context_keys(plugins: &Arc<PluginHost>, window: &str) -> Vec<Plugi
 
 /// Cancels a plugin task (`taskStarted` with `cancellable`).
 #[command(trust = trusted)]
-pub fn plugin_cancel_task(plugins: &Arc<PluginHost>, task_id: String) -> bool {
-    plugins.cancel_task(&task_id)
+pub fn plugin_cancel_task(plugins: &Arc<PluginHost>, window: &str, task_id: String) -> bool {
+    plugins.cancel_task(window, &task_id)
 }
 
 /// Search within an open picker, cancel a superseded query, or finish the session.

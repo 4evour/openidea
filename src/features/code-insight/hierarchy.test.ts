@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { HierarchyItem, OutlineItem, ReferencesIncomplete, SymbolKind } from "@/bindings";
+import type { CallHierarchy, HierarchyItem, Location, OutlineItem, SymbolKind } from "@/bindings";
 
 const hint = vi.fn();
 const hide = vi.hoisted(() => vi.fn());
@@ -50,7 +50,7 @@ const item = (name: string, fromRanges: HierarchyItem["fromRanges"] = []): Hiera
   fromRanges,
 });
 
-const callHierarchy = vi.fn((): { items: HierarchyItem[]; incomplete: ReferencesIncomplete | null } => ({
+const callHierarchy = vi.fn((): CallHierarchy => ({
   items: [item("main", [range(12, 4, 12, 8)])],
   incomplete: null,
 }));
@@ -89,14 +89,34 @@ vi.mock("@/editor/navigation/inheritanceGraph", async (orig) => {
     projectPythonIndex: async () => ({ classes: graph, index, subclasses: async () => subclasses }),
   };
 });
+/** Where the server finds the symbol at a position declared. */
+let definition: (pos: { line: number; col: number }) => Location[] | Promise<Location[]> = () => [];
 let serverUnavailable = false;
+/** How long the caret's edits take to reach the backend. */
+let caretSynced: () => Promise<void> = async () => {};
 /** How long a document takes to open before a hierarchy request. */
 let openDocument: (path: string) => Promise<void> = async () => {};
 /** A partial answer a Python server gives (it resolved only its own root). */
 let servedOverride: HierarchyItem[] | null = null;
 let caret = { doc: 1, path: "/p/Orders.java", line: 4, col: 10, word: "x", view: null };
-/** Every document's outline (the classes of Types.java sit below Orders' lines). */
+// class Shop { void sell() {} void open() {} }, in a document of its own.
+const SHOP_DOC = 2;
+const SHOP = [
+  outlineItem(
+    "Shop",
+    "class",
+    range(20, 0, 30, 1),
+    [20, 6],
+    [
+      outlineItem("sell", "method", range(21, 2, 23, 3), [21, 7]),
+      outlineItem("open", "method", range(25, 2, 27, 3), [25, 7]),
+    ],
+  ),
+];
+/** Every document's outline but Shop.java's (the classes of Types.java sit below Orders' lines). */
 let outline: OutlineItem[] = OUTLINE;
+const outlineOf = async (doc: number) => (doc === SHOP_DOC ? SHOP : outline);
+let docOutline: (doc: number) => Promise<OutlineItem[]> = outlineOf;
 
 vi.mock("@/platform/ipc", async (orig) => {
   const real = await orig<typeof import("@/platform/ipc")>();
@@ -105,8 +125,9 @@ vi.mock("@/platform/ipc", async (orig) => {
     call: async <T>(p: Promise<T>) => p,
     commands: {
       ...real.commands,
-      docOutline: async () => outline,
+      docOutline: (doc: number) => docOutline(doc),
       cancelRequest,
+      lspGoto: async (_doc: number, pos: { line: number; col: number }) => definition(pos),
       lspTypeHierarchy: async (_request: number, _doc: number, pos: { line: number; col: number }) => {
         if (serverUnavailable) throw new real.IpcError({ kind: "unavailable", message: "no type hierarchy" });
         return servedOverride ?? typeHierarchy(pos);
@@ -122,9 +143,10 @@ vi.mock("@/platform/ipc", async (orig) => {
 vi.mock("./ipc", async (orig) => ({
   ...(await orig<typeof import("./ipc")>()),
   caretContext: () => caret,
+  caretSynced: () => caretSynced(),
   withDocument: async <T>(path: string, fn: (doc: number) => Promise<T>) => {
     await openDocument(path);
-    return fn(1);
+    return fn(path === "/p/Shop.java" ? SHOP_DOC : 1);
   },
   lspRequest: async <T>(run: () => Promise<T>) => run(),
   hint: (...a: unknown[]) => hint(...a),
@@ -497,6 +519,133 @@ describe("Python type hierarchy", () => {
   });
 });
 
+describe("a call hierarchy opened where a method is called", () => {
+  const declared = (name: string, path: string, line: number): HierarchyItem => ({
+    ...item(name),
+    path,
+    selectionRange: range(line, 14, line, 14 + name.length),
+  });
+  const restore = () => {
+    caret = { doc: 1, path: "/p/Orders.java", line: 4, col: 10, word: "x", view: null };
+    servedAt = (pos) => pos.line === 2 && pos.col === 7;
+  };
+
+  it("is rooted at the called method, not at the call", async () => {
+    resetHierarchy();
+    caret = { ...caret, word: "save" };
+    servedAt = () => true;
+    callHierarchy.mockReturnValueOnce({
+      root: declared("save", "/p/OrderService.java", 20),
+      items: [item("main")],
+      incomplete: null,
+    });
+    const shown = { name: "save", path: "/p/OrderService.java", line: 20, col: 14 };
+    try {
+      await showHierarchy("call");
+      expect(useHierarchy.getState().root).toMatchObject(shown);
+      // Another project's server may not know the callers here: requests keep asking at the call.
+      const asked: unknown[] = [];
+      servedAt = (pos) => asked.push(pos) > 0;
+      callHierarchy.mockReturnValueOnce({
+        root: declared("save", "/p/OrderService.java", 20),
+        items: [item("main")],
+        incomplete: null,
+      });
+      refreshHierarchy();
+      await vi.waitFor(() => expect(useHierarchy.getState().loading).toBe(false));
+      expect(asked).toEqual([{ line: 4, col: 10 }]);
+      expect(useHierarchy.getState().root).toMatchObject(shown);
+    } finally {
+      restore();
+    }
+  });
+
+  it("ignores a replaced call hierarchy's answer while the next one waits for the caret's edits", async () => {
+    resetHierarchy();
+    servedAt = () => true;
+    let answer: (v: CallHierarchy) => void = () => {};
+    let synced: () => void = () => {};
+    try {
+      caret = { ...caret, word: "alpha", line: 4 };
+      callHierarchy.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)) as never);
+      const first = showHierarchy("call");
+      await new Promise((resolve) => setTimeout(resolve));
+      caretSynced = () => new Promise((resolve) => (synced = resolve));
+      caret = { ...caret, word: "beta", line: 10 };
+      const second = showHierarchy("call");
+      answer({ root: declared("alpha", "/p/OrderService.java", 1), items: [], incomplete: null });
+      await first;
+      expect(useHierarchy.getState().root).toMatchObject({ name: "beta", line: 10 });
+      callHierarchy.mockReturnValueOnce({
+        root: declared("beta", "/p/OrderService.java", 2),
+        items: [],
+        incomplete: null,
+      });
+      synced();
+      await second;
+      expect(useHierarchy.getState().root).toMatchObject({ name: "beta", line: 2 });
+    } finally {
+      caretSynced = async () => {};
+      restore();
+    }
+  });
+
+  it("ignores a late outline once the same method's hierarchy is opened from a call", async () => {
+    resetHierarchy();
+    let outlined: () => void = () => {};
+    docOutline = () => new Promise((resolve) => (outlined = () => resolve([])));
+    servedAt = () => false;
+    hint.mockClear();
+    try {
+      caret = { ...caret, path: "/p/OrderService.java", word: "save", line: 20, col: 14 };
+      const first = showHierarchy("call");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      servedAt = () => true;
+      caret = { ...caret, path: "/p/Orders.java", line: 4, col: 10 };
+      callHierarchy.mockReturnValueOnce({
+        root: declared("save", "/p/OrderService.java", 20),
+        items: [item("main")],
+        incomplete: null,
+      });
+      await showHierarchy("call");
+      outlined();
+      await first;
+      const s = useHierarchy.getState();
+      expect(s.children.get(ROOT_ID)?.map((n) => n.item.name)).toEqual(["main"]);
+      expect(s.failed.size).toBe(0);
+      expect(hint).not.toHaveBeenCalled();
+    } finally {
+      docOutline = outlineOf;
+      restore();
+    }
+  });
+
+  it("names the root after a refresh as the server does now", async () => {
+    resetHierarchy();
+    caret = { ...caret, word: "return" };
+    servedAt = () => true;
+    const answers = (name: string) =>
+      callHierarchy.mockReturnValueOnce({
+        root: declared(name, "/p/Orders.java", 2),
+        items: [],
+        incomplete: null,
+      });
+    try {
+      answers("run(int) : int");
+      await showHierarchy("call");
+      expect(useHierarchy.getState().root?.name).toBe("run(int) : int");
+      answers("run(long) : int");
+      refreshHierarchy();
+      await vi.waitFor(() => expect(useHierarchy.getState().root?.name).toBe("run(long) : int"));
+      // No answer for the root: where it was opened, not what it was before.
+      refreshHierarchy();
+      await vi.waitFor(() => expect(useHierarchy.getState().root).toMatchObject({ name: "return", line: 4 }));
+    } finally {
+      restore();
+    }
+  });
+});
+
 describe("closing the hierarchy tab", () => {
   it("clears the tree and hides the tool window", async () => {
     const { closeHierarchy, useHierarchy } = await import("./hierarchy");
@@ -593,6 +742,241 @@ describe("method hierarchy", () => {
     await Promise.resolve();
     expect(useHierarchy.getState().children.get(ROOT_ID)).toHaveLength(2);
     expect(useHierarchy.getState().presence.size).toBe(0);
+  });
+
+  describe("opened where a method is called", () => {
+    const at = (line: number, col: number): Location[] => [
+      { path: "/p/Shop.java", range: range(line, col, line, col + 4), uri: null },
+    ];
+    const root = () => useHierarchy.getState().root;
+    const opened = async (from: Partial<typeof caret> = {}) => {
+      resetHierarchy();
+      const before = caret;
+      caret = { ...caret, ...from };
+      try {
+        await showHierarchy("method");
+      } finally {
+        caret = before;
+        definition = () => [];
+      }
+    };
+
+    it("shows the called method's class, not the caller's", async () => {
+      definition = () => at(21, 7);
+      await opened();
+      const declared = { name: "Shop", path: "/p/Shop.java", line: 20, col: 6, method: "sell" };
+      expect(root()).toMatchObject({ ...declared, openedIn: "/p/Orders.java" });
+    });
+
+    it("works outside a method, as in a field's initializer", async () => {
+      definition = () => at(21, 7);
+      await opened({ line: 8, col: 10 });
+      expect(root()).toMatchObject({ name: "Shop", method: "sell" });
+    });
+
+    it("keeps the enclosing method for a variable, and without a server", async () => {
+      // A variable declared inside sell().
+      definition = () => at(22, 8);
+      await opened();
+      expect(root()).toMatchObject({ name: "Orders", method: "list" });
+      definition = () => Promise.reject(new Error("no server"));
+      await opened();
+      expect(root()).toMatchObject({ name: "Orders", method: "list" });
+    });
+
+    it("asks nothing on the method's own name", async () => {
+      const asked = vi.fn(() => at(21, 7));
+      definition = asked;
+      await opened({ line: 2, col: 8 });
+      expect(root()).toMatchObject({ name: "Orders", method: "list" });
+      expect(asked).not.toHaveBeenCalled();
+    });
+
+    /** Asks for sell()'s hierarchy; its server answers when the returned function is called. */
+    const askSlowly = async () => {
+      let answer: ((found: Location[]) => void) | undefined;
+      definition = () => new Promise((resolve) => (answer = resolve));
+      const shown = showHierarchy("method");
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      definition = () => at(25, 7);
+      return () => {
+        answer!(at(21, 7));
+        return shown;
+      };
+    };
+
+    it("opens the tab at once and loads while the server resolves the call", async () => {
+      resetHierarchy();
+      const answer = await askSlowly();
+      const { tabs, loading, mode } = useHierarchy.getState();
+      expect({ tabs: tabs.length, loading, mode, name: root()?.name }).toEqual({
+        tabs: 1,
+        loading: true,
+        mode: "method",
+        name: "x",
+      });
+      await answer();
+      expect(root()).toMatchObject({ name: "Shop", method: "sell" });
+      expect(useHierarchy.getState().loading).toBe(false);
+      definition = () => [];
+    });
+
+    it("keeps the shown tree when there is no method, also while the server is starting", async () => {
+      await opened();
+      const shown = useHierarchy.getState();
+      hint.mockClear();
+      const before = caret;
+      caret = { ...caret, line: 8, col: 4 };
+      vi.useFakeTimers();
+      try {
+        await showHierarchy("method");
+        expect(hint).toHaveBeenCalledTimes(1);
+        definition = () => new Promise(() => {});
+        const asked = showHierarchy("method");
+        await vi.advanceTimersByTimeAsync(1000);
+        await asked;
+        expect(hint).toHaveBeenCalledTimes(2);
+        const { root: kept, children, generation } = useHierarchy.getState();
+        expect(kept).toMatchObject({ name: "Orders", method: "list" });
+        expect(children).toBe(shown.children);
+        expect(generation).toBe(shown.generation);
+      } finally {
+        vi.useRealTimers();
+        caret = before;
+        definition = () => [];
+      }
+    });
+
+    it("keeps the method when the direction changes", async () => {
+      definition = () => at(21, 7);
+      await opened();
+      const { setDirection } = await import("./hierarchy");
+      setDirection("incoming");
+      await vi.waitFor(() => expect(useHierarchy.getState().loading).toBe(false));
+      expect(root()).toMatchObject({ name: "Shop", method: "sell" });
+      setDirection("outgoing");
+      await vi.waitFor(() => expect(useHierarchy.getState().loading).toBe(false));
+    });
+
+    it("reports a class the server finds no hierarchy of", async () => {
+      const { IpcError } = await import("@/platform/ipc");
+      const served = typeHierarchy.getMockImplementation()!;
+      typeHierarchy.mockImplementation(() => {
+        throw new IpcError({ kind: "notFound", message: "No type" });
+      });
+      try {
+        await opened({ line: 2, col: 8 });
+        expect(useHierarchy.getState().failed.has(ROOT_ID)).toBe(true);
+      } finally {
+        typeHierarchy.mockImplementation(served);
+      }
+    });
+
+    it("ignores a late answer once another hierarchy is asked for", async () => {
+      resetHierarchy();
+      const answer = await askSlowly();
+      await showHierarchy("method");
+      expect(root()).toMatchObject({ name: "Shop", method: "open" });
+      await answer();
+      expect(root()).toMatchObject({ name: "Shop", method: "open" });
+      definition = () => [];
+    });
+
+    it("ignores a late answer once the hierarchy is closed", async () => {
+      resetHierarchy();
+      const answer = await askSlowly();
+      resetHierarchy();
+      await answer();
+      expect(useHierarchy.getState()).toMatchObject({ root: null, tabs: [] });
+      definition = () => [];
+    });
+
+    it("shows the last one asked for while the outline was loading", async () => {
+      resetHierarchy();
+      let load = () => {};
+      const loaded = new Promise<void>((resolve) => (load = resolve));
+      docOutline = async (doc) => {
+        await loaded;
+        return outlineOf(doc);
+      };
+      definition = (pos) => (pos.col === 10 ? at(21, 7) : at(25, 7));
+      const before = caret;
+      try {
+        const first = showHierarchy("method");
+        caret = { ...caret, col: 12 };
+        const second = showHierarchy("method");
+        load();
+        await Promise.all([first, second]);
+        expect(root()).toMatchObject({ name: "Shop", method: "open" });
+      } finally {
+        caret = before;
+        docOutline = outlineOf;
+        definition = () => [];
+      }
+    });
+
+    it("ignores a late answer for a call outside a method once another hierarchy is shown", async () => {
+      resetHierarchy();
+      const before = caret;
+      caret = { ...caret, line: 8, col: 10 };
+      const answer = await askSlowly();
+      await showHierarchy("method");
+      caret = before;
+      await answer();
+      expect(root()).toMatchObject({ name: "Shop", method: "open" });
+      definition = () => [];
+    });
+
+    it("opens nothing for a call outside a method once the hierarchy is closed", async () => {
+      resetHierarchy();
+      const before = caret;
+      caret = { ...caret, line: 8, col: 10 };
+      const answer = await askSlowly();
+      caret = before;
+      resetHierarchy();
+      await answer();
+      expect(useHierarchy.getState()).toMatchObject({ root: null, tabs: [] });
+      definition = () => [];
+    });
+
+    it("opens nothing for a call outside a method once another tab is shown", async () => {
+      const { pinHierarchyTab, selectHierarchyTab } = await import("./hierarchy");
+      await opened();
+      const first = useHierarchy.getState().active!;
+      pinHierarchyTab(first, true);
+      await showHierarchy("method");
+      pinHierarchyTab(useHierarchy.getState().active!, true);
+      const before = caret;
+      caret = { ...caret, line: 8, col: 10 };
+      const answer = await askSlowly();
+      caret = before;
+      selectHierarchyTab(first);
+      await answer();
+      expect(useHierarchy.getState()).toMatchObject({ active: first, root: { name: "Orders", method: "list" } });
+      expect(useHierarchy.getState().tabs).toHaveLength(2);
+      definition = () => [];
+      resetHierarchy();
+    });
+
+    it("ignores a late answer once another tab is shown", async () => {
+      const { pinHierarchyTab, selectHierarchyTab } = await import("./hierarchy");
+      await opened();
+      const first = useHierarchy.getState().active!;
+      pinHierarchyTab(first, true);
+      definition = () => at(25, 7);
+      await showHierarchy("method");
+      const answer = await askSlowly();
+      selectHierarchyTab(first);
+      pinHierarchyTab(first, false);
+      await answer();
+      expect(root()).toMatchObject({ name: "Orders", method: "list" });
+      const [, second] = useHierarchy.getState().tabs;
+      // Shown again, the tab left while it was resolving asks once more.
+      selectHierarchyTab(second!.id);
+      await vi.waitFor(() => expect(root()).toMatchObject({ name: "Shop", method: "open" }));
+      definition = () => [];
+      resetHierarchy();
+    });
   });
 
   it("asks for a method when the caret is outside one", async () => {

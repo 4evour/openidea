@@ -28,6 +28,8 @@ export const intellijMacos: Record<string, string[]> = {
   "navigate.fileStructure": ["Meta+F12"],
   "navigate.nextError": ["F2"],
   "navigate.prevError": ["Shift+F2"],
+  "emmet.nextEditPoint": ["Ctrl+Alt+Right"],
+  "emmet.previousEditPoint": ["Ctrl+Alt+Left"],
   "navigate.callHierarchy": ["Ctrl+Alt+H"],
   "navigate.typeHierarchy": ["Ctrl+H"],
   // Shared with Shelve Silently, which only takes it in the Commit and Git tool windows.
@@ -86,6 +88,7 @@ export const intellijMacos: Record<string, string[]> = {
   // Code
   "code.completion": ["Ctrl+Space"],
   "code.smartTypeCompletion": ["Ctrl+Shift+Space"],
+  "editor.chooseLookupItemReplace": ["Tab"],
   "editor.inlineCompletion.trigger": ["Alt+\\"],
   "editor.inlineCompletion.accept": ["Tab"],
   "editor.inlineCompletion.acceptWord": ["Meta+Right"],
@@ -288,6 +291,7 @@ export const intellijMacos: Record<string, string[]> = {
   "file.reloadFromDisk": ["Meta+Alt+Y"],
   // Before the project view's ⇧⌘C (Copy Absolute Path), which wins there.
   "editor.copyPathWithLineNumber": [],
+  "editor.copyJsonPointer": [],
   "editor.copyAbsolutePathWithLineNumber": [],
   "editor.copyPath": [],
   "editor.copyPathReference": ["Meta+Shift+C"],
@@ -407,6 +411,7 @@ export const intellijMacos: Record<string, string[]> = {
   "debug.attachToProcess": ["Alt+Shift+F5"],
   "debug.setValue": ["F2"],
   "debug.markObject": ["F3"],
+  "debug.pinToTop": [],
   "debug.moveWatchUp": ["Alt+Shift+Up"],
   "debug.moveWatchDown": ["Alt+Shift+Down"],
   "debug.jumpToTypeSource": ["Shift+F4"],
@@ -492,6 +497,7 @@ export const intellijMacos: Record<string, string[]> = {
   "code.pasteAsPlainText": ["Meta+Alt+Shift+V"],
   "code.copyAsPlainText": [],
   "code.copyAsRichText": [],
+  "file.exportToHtml": [],
   "code.expressionTypeInfo": ["Ctrl+Shift+P"],
   "code.implementMethods": ["Ctrl+I"],
   "code.overrideMethods": ["Ctrl+O"],
@@ -538,6 +544,7 @@ export const intellijMacos: Record<string, string[]> = {
   "db.nextPage": ["Meta+Alt+Down"],
   "db.lastPage": [],
   "db.addRow": ["Meta+N"],
+  "db.duplicateRows": ["Meta+D"],
   "db.deleteRows": [],
   "db.restoreRows": [],
   // Revert Selected takes ⌥⌘Z while the selected rows have changes; Revert (everything) otherwise.

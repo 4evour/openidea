@@ -216,3 +216,26 @@ fn additions_need_a_newer_version() {
         );
     }
 }
+
+#[test]
+fn detached_task_api_snapshot() {
+    let current = surface(&root().join("wit"));
+    assert_eq!(current["tasks/type error"], "= types.error");
+    assert_eq!(
+        current["tasks/func begin-detached"],
+        "(id: string, title: string) -> result<own<tasks.task>, tasks.error>"
+    );
+}
+
+#[test]
+fn git_log_context_api_snapshot() {
+    let current = surface(&root().join("wit"));
+    assert_eq!(
+        current["invocation/type git-action-commit"],
+        "record { repository: string, hash: string, subject: string }"
+    );
+    assert_eq!(
+        current["invocation/func [method]invocation.git-action-commits"],
+        "method (self: borrow<invocation.invocation>) -> list<invocation.git-action-commit>"
+    );
+}

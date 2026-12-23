@@ -27,7 +27,11 @@ import { tx } from "@/platform/i18n";
 import { isMacHost, registerExtensionBindings } from "@/platform/keymap";
 import { addFileIconProvider, bumpFileIconRevision, registerExternalIcons, type MenuItem } from "@/ui";
 import {
+  buildNodesArg,
+  buildNodeWhenContext,
+  registerBuildNodeMenuProvider,
   registerDatabaseColumnMenuProvider,
+  type BuildNodeContext,
   registerDatabaseSchemaMenuProvider,
   registerDatabaseSourceMenuProvider,
   registerDatabaseTableMenuProvider,
@@ -97,10 +101,12 @@ import {
 } from "./views/editorLayout";
 import { editorPanelUpdates, projectEditorPanel, type EditorPanelDecl } from "./views/editorPanel";
 import { projectOverlay, type OverlayDecl } from "./views/overlay";
+import { defineCaretEffectUiPoint } from "./views/caretEffect";
 import { defineProgressBarUiPoint } from "./views/progressBar";
 import { projectDialog, type DialogDecl } from "./views/dialog";
 import { projectRunConfigType, type RunConfigTypeDecl } from "./views/runConfigForm";
 import { projectRunAnything, type RunAnythingDecl } from "./runAnything";
+import { projectUrlHandler, type UrlHandlerDecl } from "./urlHandlers";
 import { registerContentActions } from "./views/contentActions";
 import {
   PluginContentEditor,
@@ -147,18 +153,25 @@ interface MenuDecl {
     | "viewItem.context"
     | "tools"
     | "commit.message"
+    | "changes.context"
+    | "git.log.changes.context"
     | "services.context"
     | "services.toolbar"
     | "database.table.context"
     | "git.branches.popup"
     | "git.branch.context"
+    | "git.log.context"
     | "database.source.context"
     | "database.schema.context"
     | "database.column.context"
     | "openIn"
     | "runConsole.toolbar"
     | "customEditor.toolbar"
-    | "renderedDoc.context";
+    | "renderedDoc.context"
+    | "maven.context"
+    | "maven.toolbar"
+    | "gradle.context"
+    | "gradle.toolbar";
   view?: string | null;
   command: string;
   projectViewContext?: boolean;
@@ -175,12 +188,21 @@ const CONTEXT_MENUS: Record<string, ContextMenuId> = {
   "searchResults.context": "searchResults",
   "projectView.context": "projectView",
   "editorTab.context": "editorTab",
+  "changes.context": "changes",
+  "git.log.changes.context": "gitLogChanges",
   openIn: "openIn",
   "renderedDoc.context": "renderedDoc",
 };
 
 /** Menus whose entry is tied to a file, so their `when` can test the resource keys. */
-const RESOURCE_MENUS: ReadonlySet<ContextMenuId> = new Set(["projectView", "editorTab", "openIn", "editor"]);
+const RESOURCE_MENUS: ReadonlySet<ContextMenuId> = new Set([
+  "projectView",
+  "editorTab",
+  "openIn",
+  "editor",
+  "changes",
+  "gitLogChanges",
+]);
 
 const contextItems = new Map<string, { pluginId: string; decl: MenuDecl }>();
 let menuSeq = 0;
@@ -226,6 +248,7 @@ export function pluginMenuItems(
   projectView?: ProjectViewMenuContext,
   renderedDoc?: RenderedDocMenuContext,
 ): MenuItem[] {
+  if ((menu === "changes" || menu === "gitLogChanges") && !paths.length) return [];
   const out: MenuItem[] = [];
   const groups = new Map<string, MenuItem[]>();
   const resource = RESOURCE_MENUS.has(menu) ? resourceWhenContext(paths, dirs) : undefined;
@@ -433,6 +456,28 @@ export function pluginDatabaseColumnMenuItems(columns: readonly DatabaseColumnCo
 
 registerDatabaseColumnMenuProvider(pluginDatabaseColumnMenuItems);
 
+/** Maven / Gradle tool window context menu commands (API 1.26). */
+export function pluginBuildNodeMenuItems(
+  tool: BuildNodeContext["tool"],
+  nodes: readonly BuildNodeContext[],
+): MenuItem[] {
+  if (!nodes.length) return [];
+  const out: MenuItem[] = [];
+  const groups = new Map<string, MenuItem[]>();
+  const arg = buildNodesArg(nodes);
+  for (const { pluginId, decl } of contextItems.values()) {
+    if (decl.menu !== `${tool}.context`) continue;
+    const holds = (node: BuildNodeContext) =>
+      evaluateWhen(decl.when ?? undefined, { ...getContext(), ...buildNodeWhenContext(node, nodes.length) });
+    if (!nodes.every(holds)) continue;
+    const action = pluginActionId(pluginId, decl.command);
+    if (getAction(action)) addGrouped(out, groups, pluginId, decl.submenu, { kind: "action", action, arg });
+  }
+  return flattenSingleGroups(out);
+}
+
+registerBuildNodeMenuProvider(pluginBuildNodeMenuItems);
+
 /** The when keys of one selected service. */
 export function serviceWhenContext(service: ServiceContext, count: number) {
   return {
@@ -494,12 +539,16 @@ export function pluginServiceActions(services: readonly ServiceContext[]): Servi
 }
 
 function projectMenu(pluginId: string, decl: MenuDecl, plugin: PluginInfo): () => void {
-  if (decl.menu === "git.branches.popup" || decl.menu === "git.branch.context") {
+  if (decl.menu === "git.branches.popup" || decl.menu === "git.branch.context" || decl.menu === "git.log.context") {
     const id = pluginActionId(pluginId, decl.command);
     return registerGitBranchAction(decl.menu, {
       id,
-      title: decl.commandTitle ?? getAction(id)?.title,
+      pluginId,
+      // For `git.log.context`, leave `title` unset unless localized via `commandTitle` so
+      // `gitLogContextActions` reads the live `action.title` if the command is retitled or reloaded.
+      title: decl.menu === "git.log.context" ? decl.commandTitle : (decl.commandTitle ?? getAction(id)?.title),
       when: decl.when ?? undefined,
+      submenu: decl.submenu ?? undefined,
     });
   }
   if (decl.menu === "tools") {
@@ -522,7 +571,9 @@ function projectMenu(pluginId: string, decl: MenuDecl, plugin: PluginInfo): () =
     decl.menu === "commit.message" ||
     decl.menu === "editor.title" ||
     decl.menu === "mainToolbar" ||
-    decl.menu === "runConsole.toolbar"
+    decl.menu === "runConsole.toolbar" ||
+    decl.menu === "maven.toolbar" ||
+    decl.menu === "gradle.toolbar"
   ) {
     const action = pluginActionId(pluginId, decl.command);
     const label = getAction(action)?.title ?? `${plugin.name}: ${decl.command}`;
@@ -620,9 +671,30 @@ interface StatusDecl {
   command?: string | null;
   align: "left" | "right";
   priority: number;
+  /** API 1.26: while false the item is not shown. */
+  when?: string | null;
 }
 
 function projectStatusBar(pluginId: string, decl: StatusDecl, plugin: PluginInfo | undefined): () => void {
+  if (!decl.when) return declareDeclaredStatusBar(pluginId, decl, plugin);
+  let dispose = () => {};
+  let visible = false;
+  const refresh = () => {
+    const next = evaluateWhen(decl.when ?? undefined);
+    if (next === visible) return;
+    dispose();
+    visible = next;
+    dispose = next ? declareDeclaredStatusBar(pluginId, decl, plugin) : () => {};
+  };
+  const unsubscribe = useContextKeys.subscribe(refresh);
+  refresh();
+  return () => {
+    unsubscribe();
+    dispose();
+  };
+}
+
+function declareDeclaredStatusBar(pluginId: string, decl: StatusDecl, plugin: PluginInfo | undefined): () => void {
   let disposed = false;
   const initialIcon = decl.icon
     ? decl.icon.endsWith(".svg")
@@ -899,6 +971,7 @@ export function defineViewUiPoints(): () => void {
       project: ({ pluginId, decl }) => projectOverlay(pluginId, decl),
     }),
     defineProgressBarUiPoint(),
+    defineCaretEffectUiPoint(),
     defineUiPoint<DialogDecl>("dialogs", {
       title: "Dialogs",
       project: ({ pluginId, decl }) => projectDialog(pluginId, decl),
@@ -937,6 +1010,10 @@ export function defineViewUiPoints(): () => void {
     defineUiPoint<CommitCheckDecl>("commitChecks", {
       title: "Commit Checks",
       project: ({ pluginId, decl }) => projectCommitCheck(pluginId, decl),
+    }),
+    defineUiPoint<UrlHandlerDecl>("urlHandlers", {
+      title: "URL Handlers",
+      project: (item) => projectUrlHandler(item),
     }),
     defineTemplateUiPoints(),
   ];
@@ -1034,7 +1111,17 @@ export function startViewUi(
     registerServiceSelectionItems({ id: "plugins", menu: pluginServiceMenuItems, actions: pluginServiceActions }),
     registerMenuGroup({
       id: "plugins",
-      menus: ["editor", "projectView", "editorTab", "problems", "searchResults", "openIn", "renderedDoc"],
+      menus: [
+        "editor",
+        "projectView",
+        "editorTab",
+        "changes",
+        "gitLogChanges",
+        "problems",
+        "searchResults",
+        "openIn",
+        "renderedDoc",
+      ],
       order: 90,
       virtualProjectFolders: true,
       items: (menu, ctx) => {

@@ -200,6 +200,10 @@
   overflow-x: hidden;
   overscroll-behavior-y: none;
   overflow-anchor: none;
+  /* Isolate the conversation stream from sibling layout queries (e.g. Composer's CodeMirror
+     measure) without toggling `content-visibility: hidden` on the scroll container, which forces
+     WebKit to discard and synchronously re-lay out every row when returning to a kept-alive tab. */
+  contain: strict;
   /* Keep the navigation gutter stable when Jump to Latest appears. */
   padding: var(--agent-chat-stream-padding);
   padding-right: calc(var(--agent-chat-stream-padding) + var(--nav-size));
@@ -244,9 +248,11 @@
   min-width: 0;
   contain-intrinsic-size: auto var(--row-height, 120px);
 }
-/* Laid out once, a row away from the view skips rendering at its remembered size (`useOffscreenRows`). */
+/* Laid out once, a row away from the view skips rendering at its remembered size (`useOffscreenRows`),
+   and releases its compositing layer while skipped so long histories don't bloat WebKit's layer tree. */
 .conversationRow[data-measured]:not([data-near]) {
   content-visibility: auto;
+  will-change: auto;
 }
 /* WebKit leaves a stale selection highlight on rows that skipped rendering (`useOffscreenRows`). */
 .conversationRow[data-measured][data-selection] {
@@ -263,15 +269,6 @@
 }
 .stream:focus {
   outline: none;
-}
-/* Isolate the conversation stream from sibling layout queries (e.g. Composer's CodeMirror
-   IntersectionObserver measure) while the kept-alive tab is hidden, without blocking WebKit's
-   stale-selection flush when `[data-selection]` is set on the hidden tab. */
-.streamHidden {
-  content-visibility: hidden;
-}
-:global([data-selection]) .streamHidden {
-  content-visibility: visible;
 }
 .jumpToLatest {
   position: absolute;
@@ -904,6 +901,11 @@
   -webkit-user-select: none;
   user-select: none;
 }
+/* Mermaid sizes label boxes before the host inherits the chat's wrapping; wrapping a
+   name onto a second line then clips it outside the foreignObject. */
+.markdown :global(.mermaid-drawing) {
+  overflow-wrap: normal;
+}
 .markdown :global([data-mermaid-state="error"] > .mermaid-output) {
   margin-top: 6px;
   padding: 6px 10px;
@@ -1114,6 +1116,12 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Gives way before the title it follows. */
+.compactionTokens {
+  composes: toolTitle;
+  flex-shrink: 1000;
+  color: var(--fg-subtle);
 }
 .toolChevron {
   flex: none;
@@ -1344,6 +1352,32 @@
   border-radius: var(--radius-small);
   background: var(--bg-feedback-warning);
   color: var(--fg-secondary);
+}
+/* An agent's notice: the permission row's shape with a severity's feedback colors. */
+.noticeInfo {
+  border-color: var(--border-feedback-info);
+  background: var(--bg-feedback-info);
+}
+.noticeInfo > svg {
+  color: var(--info);
+}
+.noticeWarning {
+  border-color: var(--border-feedback-warning);
+  background: var(--bg-feedback-warning);
+}
+.noticeWarning > svg {
+  color: var(--warning);
+}
+.noticeError {
+  border-color: var(--border-feedback-error);
+  background: var(--bg-feedback-error);
+}
+.noticeError > svg {
+  color: var(--danger);
+}
+.noticeDescription {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .permissionLine > svg,
 .error > svg,
@@ -1844,6 +1878,12 @@
 }
 
 /* The Changes tab: the file tree beside the diff of every file, under one toolbar. */
+.changesTreeWrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
 .changes {
   composes: surface glassClear from "../../styles/BackgroundImage.module.css";
   --background-image-surface: var(--bg-app);
@@ -1956,6 +1996,37 @@
 }
 .removed {
   color: var(--danger);
+}
+
+/* The turn's diff counts under a user message: a quiet link-shaped button. */
+.turnDiff {
+  align-self: flex-end;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 0.85em;
+  color: var(--fg-muted);
+}
+.turnDiff:hover {
+  color: var(--fg-secondary);
+  text-decoration: underline;
+}
+.turnDiff:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-small);
+}
+.turnDiff:disabled {
+  cursor: default;
+}
+.turnDiff:disabled:hover {
+  color: var(--fg-muted);
+  text-decoration: none;
 }
 
 /* Subagents: a card per subagent in its parent's conversation, and the way into its own. */
@@ -2472,6 +2543,10 @@
 .shimmer {
   color: var(--fg);
   animation: shimmer 1.8s ease-in-out infinite;
+}
+:global([data-kept-hidden]) .shimmer {
+  /* As the spinner in a pane that is not shown (Spinner.module.css). */
+  animation-play-state: paused;
 }
 @keyframes shimmer {
   0%,
