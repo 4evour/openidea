@@ -231,6 +231,9 @@ pub fn sanitize_forwarded(mut event: PluginEvent) -> Option<PluginEvent> {
             | PluginEvent::CommitRequested { .. }
             | PluginEvent::ClipboardRequested { .. }
             | PluginEvent::LineMarkersChanged { .. }
+            | PluginEvent::TabTitleProvidersChanged
+            | PluginEvent::InlayHintsChanged { .. }
+            | PluginEvent::TabTitlesChanged { .. }
             | PluginEvent::RenderedDocsChanged { .. }
             | PluginEvent::EndpointsChanged { .. }
     );
@@ -283,12 +286,22 @@ impl PluginHost {
                 let files = self.package_files(p).ok()?;
                 let digest = package_digest(p.dir(), &files).ok()?;
                 let granted = p.meta.lock().granted.iter().map(ToString::to_string).collect();
-                let enabled = self.is_enabled_for_key(p.id(), project_key)
-                    && !plan.blocked.contains_key(p.id())
-                    && matches!(p.status(), super::PluginStatus::Active | super::PluginStatus::Inactive);
+                let enabled = self.runs_remotely(p, project_key, &plan);
                 Some(RemotePackage { id: p.id().to_owned(), digest, granted, enabled })
             })
             .collect()
+    }
+
+    /// Whether `plugin` is on in remote project `project_key`, whose dependencies are `plan`.
+    fn runs_remotely(
+        &self,
+        plugin: &super::LoadedPlugin,
+        project_key: Option<&str>,
+        plan: &ide_extension::Plan,
+    ) -> bool {
+        self.is_enabled_for_key(plugin.id(), project_key)
+            && !plan.blocked.contains_key(plugin.id())
+            && matches!(plugin.status(), super::PluginStatus::Active | super::PluginStatus::Inactive)
     }
 
     /// The files of a package for [`SYNC_PACKAGES`], the manifest first.
@@ -305,11 +318,12 @@ impl PluginHost {
             .collect()
     }
 
-    /// A plugin a server may act for: one [`remote_packages`](Self::remote_packages) sends, and
-    /// enabled. A server may name any plugin, so this is checked on every request it makes.
-    fn remote_plugin(&self, id: &str) -> Result<Arc<super::LoadedPlugin>, String> {
+    /// A plugin the server of remote project `project_key` may act for: one
+    /// [`remote_packages_for`](Self::remote_packages_for) sends as enabled. A server may name any
+    /// plugin, so this is checked on every request it makes.
+    fn remote_plugin(&self, id: &str, project_key: Option<&str>) -> Result<Arc<super::LoadedPlugin>, String> {
         let plugin = self.get(id).map_err(|e| e.message)?;
-        if !synced(&plugin) || !matches!(plugin.status(), super::PluginStatus::Active | super::PluginStatus::Inactive) {
+        if !synced(&plugin) || !self.runs_remotely(&plugin, project_key, &self.project_dependency_plan(project_key)) {
             return Err("plugin not available remotely".into());
         }
         Ok(plugin)
@@ -317,8 +331,8 @@ impl PluginHost {
 
     /// A secret a plugin declares, for its remote instance (`plugin_secret`): only with a current
     /// `secrets` grant, as a request header on this machine needs.
-    pub fn declared_secret(&self, id: &str, name: &str) -> Option<String> {
-        let plugin = self.remote_plugin(id).ok()?;
+    pub fn declared_secret(&self, project_key: Option<&str>, id: &str, name: &str) -> Option<String> {
+        let plugin = self.remote_plugin(id, project_key).ok()?;
         if !plugin.meta.lock().granted.iter().any(|g| g.covers(&ide_extension::Capability::Secrets)) {
             return None;
         }
@@ -412,6 +426,7 @@ impl RemotePlugins {
         let mut host = PluginHost::new(data_dir.join(PLUGINS_DIR), Arc::new(sink), Limits::default())?;
         host.owns_secrets = false;
         let host = Arc::new(host);
+        host.connect_plugins();
         host.set_net_hosts_session_only();
         projects.set_plugin_host(&host);
         host.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(projects)))));
@@ -443,6 +458,7 @@ impl RemotePlugins {
     ) -> PackageSyncReport {
         let _guard = self.sync.lock();
         let mut report = PackageSyncReport::default();
+        let mut callers: Vec<(RemotePackage, Consent)> = Vec::new();
         let wanted: BTreeSet<&str> = packages.iter().map(|p| p.id.as_str()).collect();
         let installed: Vec<String> = self
             .host
@@ -480,6 +496,9 @@ impl RemotePlugins {
             }
             // The desktop asked the user, change of signer included.
             let consent = Consent { optional: pkg.granted.clone(), signer_change: true };
+            if pkg.granted.iter().any(|cap| cap.starts_with("plugin:")) {
+                callers.push((pkg.clone(), consent.clone()));
+            }
             if self.current_digest(&pkg.id).as_deref() == Some(pkg.digest.as_str()) {
                 if let Err(e) = self.follow_grants(&pkg, &consent) {
                     report.failed.push(format!("{}: {e}", pkg.id));
@@ -492,6 +511,14 @@ impl RemotePlugins {
                     Ok(()) => report.installed.push(pkg.id),
                     Err(e) => report.failed.push(format!("{}: {}", pkg.id, e.message)),
                 },
+            }
+        }
+        // The grant of an API holds once the plugin exposing it is there, which may have come after.
+        for (pkg, consent) in callers {
+            if self.current_digest(&pkg.id).as_deref() == Some(pkg.digest.as_str())
+                && let Err(e) = self.follow_grants(&pkg, &consent)
+            {
+                report.failed.push(format!("{}: {e}", pkg.id));
             }
         }
         report
@@ -687,8 +714,8 @@ impl super::auth::Service for ClientLoopbacks {
 
 impl PluginHost {
     /// A remote instance may mutate only declared secrets with a current grant.
-    pub fn remote_secret_write(&self, request: SecretWrite) -> Result<(), String> {
-        let plugin = self.remote_plugin(&request.plugin)?;
+    pub fn remote_secret_write(&self, project_key: Option<&str>, request: SecretWrite) -> Result<(), String> {
+        let plugin = self.remote_plugin(&request.plugin, project_key)?;
         if !plugin.meta.lock().granted.iter().any(|g| g.covers(&ide_extension::Capability::Secrets)) {
             return Err("secrets capability not granted".into());
         }
@@ -713,9 +740,14 @@ impl PluginHost {
         store.set(plugin.id(), &request.name, value)
     }
     /// Serves a connected remote instance using this connection's actual window.
-    pub fn remote_auth(&self, window: &str, request: AuthRequest) -> Result<serde_json::Value, ide_plugin::HostError> {
+    pub fn remote_auth(
+        &self,
+        project_key: Option<&str>,
+        window: &str,
+        request: AuthRequest,
+    ) -> Result<serde_json::Value, ide_plugin::HostError> {
         if matches!(&request.operation, AuthOperation::Begin { .. } | AuthOperation::Wait { .. }) {
-            self.remote_plugin(&request.plugin).map_err(ide_plugin::HostError::NotFound)?;
+            self.remote_plugin(&request.plugin, project_key).map_err(ide_plugin::HostError::NotFound)?;
         }
         let owner = format!("remote:{window}:{}", request.plugin);
         let service = self.shared.loopbacks.read().clone();

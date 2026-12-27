@@ -15,7 +15,9 @@ import type {
   MarketPlugin,
   PluginIcon as PluginIconData,
   PluginInfo,
+  PluginProgram,
   PluginNetSetting,
+  PluginFsReadSetting,
   PluginStatus,
 } from "@/bindings";
 import {
@@ -36,9 +38,13 @@ import {
   type MenuItem,
   T,
 } from "@/ui";
-import { CapabilityReason, RiskBadge, sortByRisk, capabilityDescription } from "./consent";
+import { useAccountAvailable } from "@/workbench/account";
+import { Reviews } from "./Reviews";
+import { Screenshots } from "./Screenshots";
+import { RatingLabel } from "./Stars";
+import { CapabilityApiText, CapabilityReason, RiskBadge, sortByRisk, capabilityDescription } from "./consent";
 import { pluginIconName } from "./pluginIcon";
-import { formatDownloads, groupMarket, monogram, suggestedFor, suggestionPaths } from "./market";
+import { formatDownloads, groupMarket, type MarketSort, monogram, suggestedFor, suggestionPaths } from "./market";
 import { projectHas } from "./workspaceContains";
 import { localizeContributions, usePluginCatalogs, usePluginT } from "./pluginText";
 import { itemsOf, uiPoint } from "./projection";
@@ -59,12 +65,15 @@ import {
   revokePluginNetHost,
   approvePluginNetSetting,
   forgetPluginNetSetting,
+  approvePluginFsReadSetting,
+  forgetPluginFsReadSetting,
   setPluginEnabled,
   setPluginProjectEnabled,
   uninstallPlugin,
   updateAllPlugins,
   usePlugins,
   PERMISSIONS_FOCUS,
+  REVIEWS_FOCUS,
 } from "./store";
 import { useProject } from "@/platform/project";
 import { onIndexListChanged } from "@/platform/indexState";
@@ -75,7 +84,8 @@ import { useSettingsHeaderSlot, useSettingsPageFocus } from "@/workbench/contrib
 import { createPortal } from "react-dom";
 import styles from "./PluginsPage.module.css";
 import { pluginsBackend } from "./backend";
-import { confirm } from "@/workbench/messages";
+import { confirmProgram } from "./permissionPrompt";
+import { confirmDisableDependents, toggleCheckboxEnabled } from "./toggle";
 import { tx, useI18n, useTx } from "@/platform/i18n";
 import { PluginMarkdown, localizePluginText } from "./pluginMarkdown";
 
@@ -428,31 +438,6 @@ function Relations({ plugin }: { plugin: PluginInfo }) {
   );
 }
 
-/** Asks before disabling a plugin that enabled plugins need: they stop with it. */
-async function confirmDisableDependents(plugin: PluginInfo): Promise<boolean> {
-  const needing = plugin.dependents.filter((d) => d.enabled).map((d) => d.name);
-  if (needing.length === 0) return true;
-  const names = needing.join(", ");
-  return confirm({
-    title: tx("Disable plugin"),
-    message:
-      needing.length === 1
-        ? tx`${names} needs ${plugin.name} and stops while it is disabled. Disable it anyway?`
-        : tx`${names} need ${plugin.name} and stop while it is disabled. Disable it anyway?`,
-    ok: tx("Disable"),
-    icon: "warning",
-  });
-}
-
-async function toggleCheckboxEnabled(plugin: PluginInfo, nextEnabled: boolean): Promise<void> {
-  if (!nextEnabled && !(await confirmDisableDependents(plugin))) return;
-  if (plugin.projectOverride != null) {
-    await setPluginProjectEnabled(plugin.id, nextEnabled);
-  } else {
-    await setPluginEnabled(plugin.id, nextEnabled);
-  }
-}
-
 async function toggleEnabled(plugin: PluginInfo): Promise<void> {
   const restart = plugin.enabled && plugin.status === "failed";
   const nextEnabled = !plugin.enabled || restart;
@@ -503,8 +488,22 @@ function scopeMenuItems(plugin: PluginInfo): MenuItem[] {
   ];
 }
 
-function DetailTabs({ notes, overview }: { notes: string | null; overview: ReactNode }) {
-  const [tab, setTab] = useState<"overview" | "whatsNew">("overview");
+type DetailTab = "overview" | "whatsNew" | "reviews";
+
+function DetailTabs({
+  notes,
+  overview,
+  reviewed,
+  initialTab = "overview",
+}: {
+  notes: string | null;
+  overview: ReactNode;
+  /** The marketplace plugin whose reviews to offer, and its installed version. */
+  reviewed?: { id: string; version: string | null };
+  initialTab?: DetailTab;
+}) {
+  const [tab, setTab] = useState<DetailTab>(initialTab);
+  const reviews = useAccountAvailable() ? reviewed : undefined;
   return (
     <>
       <Tabs
@@ -516,10 +515,13 @@ function DetailTabs({ notes, overview }: { notes: string | null; overview: React
         items={[
           { id: "overview", label: "Overview" },
           { id: "whatsNew", label: "What's New" },
+          ...(reviews ? [{ id: "reviews", label: "Reviews" }] : []),
         ]}
       />
       {tab === "overview" ? (
         overview
+      ) : tab === "reviews" && reviews ? (
+        <Reviews key={reviews.id} plugin={reviews.id} version={reviews.version} />
       ) : notes?.trim() ? (
         <PluginMarkdown text={notes} className={styles.notes} />
       ) : (
@@ -570,6 +572,7 @@ function CapabilityRow({ cap, children, program }: { cap: CapabilityInfo; childr
         <RiskBadge risk={cap.risk} />
       </div>
       <p className={styles.capabilityDescription}>{capabilityDescription(cap)}</p>
+      <CapabilityApiText cap={cap} />
       <CapabilityReason cap={cap} />
       {program}
     </li>
@@ -579,42 +582,39 @@ function CapabilityRow({ cap, children, program }: { cap: CapabilityInfo; childr
 function ProgramPermission({ plugin, cap, disabled }: { plugin: PluginInfo; cap: CapabilityInfo; disabled: boolean }) {
   const project = useProject((s) => s.project);
   const [scope, setScope] = useState<"global" | "project">("global");
-  const [path, setPath] = useState("");
+  const program = cap.id.slice("process:".length);
+  const [inspection, setInspection] = useState<PluginProgram | Error | null>(null);
+  const file = cap.granted && !(inspection instanceof Error) ? inspection : null;
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   useEffect(() => {
+    if (!cap.granted || working) return;
     let live = true;
     void pluginsBackend()
-      .program(plugin.id, cap.id.slice(8), scope)
-      .then((p) => {
-        if (live) setPath(p);
+      .program(plugin.id, program, scope)
+      .then((result) => {
+        if (live) setInspection(result);
       })
-      .catch(() => {
-        if (live) setPath("");
+      .catch((e: unknown) => {
+        if (live) setInspection(e instanceof Error ? e : new Error(String(e)));
       });
     return () => {
       live = false;
     };
-  }, [plugin, cap.id, scope, working]);
-  const choose = async (reset: boolean) => {
+  }, [plugin, cap.granted, program, scope, working]);
+  const choose = async (action: "choose" | "reset" | "reapprove") => {
     setError("");
     setWorking(true);
     try {
-      const selected = reset ? null : await pluginsBackend().pickProgram();
-      if (!reset && !selected) return;
-      const message = reset
-        ? tx("Revalidate the default executable? If it is unavailable, this permission will be revoked.")
-        : tx`Allow ${plugin.name} to run ${selected}? This is equivalent to running arbitrary code on this machine.`;
-      if (
-        !(await confirm({
-          title: tx("Approve plugin executable"),
-          message,
-          ok: tx("Allow"),
-          icon: "warning",
-        }))
-      )
-        return;
-      await pluginsBackend().chooseProgram(plugin.id, cap.id, scope, selected);
+      if (action === "reapprove") {
+        if (file?.kind !== "changed" || !(await confirmProgram(plugin.name, file.path))) return;
+        await pluginsBackend().reapproveProgram(plugin.id, program, scope, file.revision);
+      } else {
+        const selected = action === "reset" ? null : await pluginsBackend().pickProgram();
+        if (action === "choose" && !selected) return;
+        if (!(await confirmProgram(plugin.name, selected))) return;
+        await pluginsBackend().chooseProgram(plugin.id, cap.id, scope, selected);
+      }
       await refreshPlugins();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -622,27 +622,48 @@ function ProgramPermission({ plugin, cap, disabled }: { plugin: PluginInfo; cap:
       setWorking(false);
     }
   };
+  const path = file?.path;
+  const message = error || (cap.granted && inspection instanceof Error && inspection.message);
   return (
     <div className={styles.programPermission}>
-      {path && <span className={clsx(styles.mono, styles.programPath)}>{path}</span>}
-      <Select
+      {path &&
+        file &&
+        (file.kind === "ready" ? (
+          <span className={clsx(styles.mono, styles.programPath)}>{path}</span>
+        ) : (
+          <span className={clsx(styles.error, styles.programPath)} role="alert">
+            {file.kind === "changed" ? tx`${path} changed since you approved it.` : tx`${path} is unavailable.`}
+          </span>
+        ))}
+      <Select<"global" | "project">
         aria-label={tx("Executable scope")}
+        disabled={working}
         value={scope}
-        onChange={(value) => setScope(value as "global" | "project")}
+        onChange={(value) => {
+          if (value === scope) return;
+          setInspection(null);
+          setError("");
+          setScope(value);
+        }}
         options={[
           { value: "global", label: tx("Global") },
-          ...(project ? [{ value: "project", label: tx("Project") }] : []),
+          ...(project ? [{ value: "project" as const, label: tx("Project") }] : []),
         ]}
       />
-      <Button disabled={disabled || working} onClick={() => void choose(false)}>
+      {file?.kind === "changed" && (
+        <Button disabled={disabled || working} onClick={() => void choose("reapprove")}>
+          {tx("Approve new file")}
+        </Button>
+      )}
+      <Button disabled={disabled || working} onClick={() => void choose("choose")}>
         {tx("Choose executable…")}
       </Button>
-      <Button disabled={disabled || working} onClick={() => void choose(true)}>
+      <Button disabled={disabled || working} onClick={() => void choose("reset")}>
         {tx("Reset executable")}
       </Button>
-      {error && (
+      {message && (
         <span role="alert" className={styles.error}>
-          {error}
+          {message}
         </span>
       )}
     </div>
@@ -650,6 +671,7 @@ function ProgramPermission({ plugin, cap, disabled }: { plugin: PluginInfo; cap:
 }
 
 function CapabilityList({ plugin, busy }: { plugin: PluginInfo; busy: boolean }) {
+  const root = useProject((s) => s.project?.root);
   if (plugin.capabilities.length === 0 && plugin.netHosts.length === 0 && plugin.netSettings.length === 0) {
     return (
       <div className={styles.muted}>
@@ -666,7 +688,7 @@ function CapabilityList({ plugin, busy }: { plugin: PluginInfo; busy: boolean })
           cap={c}
           program={
             c.id.startsWith("process:") ? (
-              <ProgramPermission plugin={plugin} cap={c} disabled={busy || !confirmed} />
+              <ProgramPermission key={`${plugin.id}:${root}`} plugin={plugin} cap={c} disabled={busy || !confirmed} />
             ) : (
               c.id === "java.agent" && <JavaAgentDetail plugin={plugin} cap={c} disabled={busy || !confirmed} />
             )
@@ -691,7 +713,60 @@ function CapabilityList({ plugin, busy }: { plugin: PluginInfo; busy: boolean })
           disabled={busy || !confirmed}
         />
       ))}
+      {(plugin.fsReadSettings ?? []).map((entry) => (
+        <FsReadSettingRow key={entry.setting} plugin={plugin} entry={entry} disabled={busy || !confirmed} />
+      ))}
     </ul>
+  );
+}
+
+/** A folder a `fs.read:setting:<key>` grant approved in Settings, or the pending one to approve. */
+function FsReadSettingRow({
+  plugin,
+  entry,
+  disabled,
+}: {
+  plugin: PluginInfo;
+  entry: PluginFsReadSetting;
+  disabled: boolean;
+}) {
+  const label = `fs.read:setting:${entry.setting}`;
+  const pending = entry.pending;
+  return (
+    <li className={styles.capabilityItem}>
+      <div className={styles.capabilityHeader}>
+        <span className={styles.mono}>{label}</span>
+        <RiskBadge risk="high" />
+      </div>
+      {pending ? (
+        <>
+          <p className={styles.capabilityDescription}>
+            {tx`The “${entry.setting}” setting now holds ${pending}. Approve it to let the plugin read files under this folder.`}
+          </p>
+          <div className={styles.programPermission}>
+            <Button
+              disabled={disabled}
+              onClick={() => void approvePluginFsReadSetting(plugin.id, entry.setting, pending)}
+            >
+              {tx("Approve")}
+            </Button>
+          </div>
+        </>
+      ) : (
+        entry.path && (
+          <>
+            <p className={styles.capabilityDescription}>
+              {tx`The folder set in the “${entry.setting}” setting (${entry.path}). Remove it to leave it unapproved.`}
+            </p>
+            <div className={styles.programPermission}>
+              <Button disabled={disabled} onClick={() => void forgetPluginFsReadSetting(plugin.id, entry.setting)}>
+                {tx("Remove")}
+              </Button>
+            </div>
+          </>
+        )
+      )}
+    </li>
   );
 }
 
@@ -862,6 +937,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
   const update = useMarketUpdate(plugin);
   const updating = usePlugins((s) => !!update && !!s.downloading[update.id]);
   const homepage = useHomepage(plugin);
+  const listed = usePlugins((s) => plugin.source === "installed" && !!s.market?.some((m) => m.id === plugin.id));
   const status = STATUS[plugin.status];
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const { authors, emails } = authorContacts(plugin.authors);
@@ -903,6 +979,11 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
         <div className={styles.error} role="alert">
           {plugin.error}
         </div>
+      )}
+      {!!plugin.screenshots && (
+        <Screenshots
+          source={{ kind: "installed", id: plugin.id, version: plugin.version, count: plugin.screenshots }}
+        />
       )}
       {description && <PluginMarkdown text={description} className={styles.description} />}
 
@@ -1081,7 +1162,11 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
           </div>
         )}
       </header>
-      <DetailTabs notes={notes} overview={overview} />
+      <DetailTabs
+        notes={notes}
+        overview={overview}
+        reviewed={listed ? { id: plugin.id, version: plugin.version } : undefined}
+      />
     </div>
   );
 }
@@ -1375,6 +1460,7 @@ function MarketRow({ entry, selected, onSelect }: { entry: MarketPlugin; selecte
                 {formatDownloads(entry.downloads)}
               </span>
             )}
+            {entry.rating && <RatingLabel rating={entry.rating} />}
             <span className={styles.rowVendor}>{publisherOf(entry)}</span>
           </span>
         </span>
@@ -1420,10 +1506,13 @@ function MarketGroup({
 
 function MarketDetails({
   entry,
+  showReviews,
   suggestedBy,
   onInstalled,
 }: {
   entry: MarketPlugin;
+  /** Open with the Reviews tab. */
+  showReviews: boolean;
   suggestedBy: string | undefined;
   onInstalled: (id: string) => void;
 }) {
@@ -1433,6 +1522,16 @@ function MarketDetails({
   const { authors, emails } = authorContacts(entry.authors ?? []);
   const overview = (
     <>
+      {entry.screenshots && (
+        <Screenshots
+          source={{
+            kind: "market",
+            id: entry.id,
+            hash: entry.screenshots.sha256,
+            count: entry.screenshots.images.length,
+          }}
+        />
+      )}
       {description && <PluginMarkdown text={description} className={styles.description} />}
       <dl className={styles.facts}>
         <dt>
@@ -1495,6 +1594,7 @@ function MarketDetails({
                   {formatDownloads(entry.downloads)}
                 </span>
               )}
+              {entry.rating && <RatingLabel rating={entry.rating} />}
               <span className={styles.version}>
                 <Icon name="tag" size={12} />
                 {entry.version}
@@ -1525,7 +1625,12 @@ function MarketDetails({
           <span>{tx`Suggested because this project has ${suggestedBy}.`}</span>
         </p>
       )}
-      <DetailTabs notes={notes} overview={overview} />
+      <DetailTabs
+        notes={notes}
+        overview={overview}
+        reviewed={{ id: entry.id, version: entry.installed ?? null }}
+        initialTab={showReviews ? "reviews" : undefined}
+      />
     </div>
   );
 }
@@ -1571,6 +1676,7 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedCatalogId, setSelectedCatalogId] = useState<string | null>(null);
   const pageRef = useRef<HTMLDivElement>(null);
+  const marketList = useRef<HTMLUListElement>(null);
   const [stacked, setStacked] = useState(false);
 
   useLayoutEffect(() => {
@@ -1590,6 +1696,7 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
     void refreshMarket(false);
   }, []);
   const [selectedMarketId, setSelectedMarketId] = useState<string | null>(null);
+  const [marketSort, setMarketSort] = useState<MarketSort>("relevance");
   const [category, setCategory] = useState<Category | "all">("all");
   // Opened as `plugins#themes` (Appearance › Get more themes): browse the marketplace's themes.
   const { focus, consume } = useSettingsPageFocus();
@@ -1598,6 +1705,19 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
     setTab("marketplace");
     setCategory("themes");
     consume();
+  }, [focus, consume]);
+  // `plugins#reviews:<id>`, from a notification about a review.
+  const [reviewsOf, setReviewsOf] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus?.startsWith(REVIEWS_FOCUS)) return;
+    const id = focus.slice(REVIEWS_FOCUS.length);
+    consume();
+    setTab("marketplace");
+    setQuery("");
+    setCategory("all");
+    setSelectedCatalogId(null);
+    setSelectedMarketId(id);
+    setReviewsOf(id);
   }, [focus, consume]);
   const marketShown = useMemo(
     () =>
@@ -1609,10 +1729,16 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
     [market, query, category],
   );
   const suggestions = useSuggestions(market);
+  // Check the entire index so filtering never changes the selected order.
+  const canSort = (key: MarketSort) =>
+    key === "rating" || key === "updatedAt" || key === "publishedAt"
+      ? !!market?.some((entry) => entry[key] != null)
+      : true;
+  const sort = canSort(marketSort) ? marketSort : "relevance";
   const browsing = !query.trim() && category === "all";
   const groups = useMemo(
-    () => groupMarket(marketShown, query, browsing, suggestions),
-    [marketShown, query, browsing, suggestions],
+    () => groupMarket(marketShown, query, browsing, suggestions, sort),
+    [marketShown, query, browsing, suggestions, sort],
   );
   const marketOrder = [...groups.suggested, ...groups.featured, ...groups.community];
 
@@ -1680,6 +1806,29 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
     setSelectedId(id);
   };
 
+  const openSort = (e: MouseEvent<HTMLButtonElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const choice = (key: MarketSort, label: string): MenuItem => ({
+      label,
+      checked: sort === key,
+      disabled: !canSort(key),
+      run: () => {
+        setMarketSort(key);
+        if (collapsed.has("community")) toggleGroup("community");
+        if (marketList.current) marketList.current.scrollTop = 0;
+      },
+    });
+    showContextMenu({ x: r.left, y: r.bottom + 2 }, [
+      { kind: "header", label: "Sort By" },
+      choice("relevance", tx("Relevance")),
+      choice("downloads", tx("Downloads")),
+      choice("name", tx("Name")),
+      choice("rating", tx("Rating")),
+      choice("updatedAt", tx("Updated")),
+      choice("publishedAt", tx("Newly Published")),
+    ]);
+  };
+
   const openGear = (e: MouseEvent<HTMLButtonElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
     showContextMenu(
@@ -1745,7 +1894,16 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
               aria-label="Filter plugins"
             />
             {tab === "marketplace" && (market?.length ?? 0) > 0 && (
-              <CategoryFilter market={market ?? []} value={category} onChange={setCategory} />
+              <div className={styles.marketFilters}>
+                <CategoryFilter market={market ?? []} value={category} onChange={setCategory} />
+                <IconButton
+                  icon="sort"
+                  title="Sort By"
+                  aria-haspopup="menu"
+                  tone={sort === "relevance" ? "default" : "accent"}
+                  onClick={openSort}
+                />
+              </div>
             )}
           </div>
           {tab === "installed" ? (
@@ -1760,7 +1918,7 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
               )}
             </ul>
           ) : (
-            <ul className={styles.list} aria-label={tx("Available plugins")}>
+            <ul ref={marketList} className={styles.list} aria-label={tx("Available plugins")}>
               {marketError && <li className={clsx(styles.listEmpty, styles.errorText)}>{marketError}</li>}
               <MarketGroup
                 idPrefix="suggested"
@@ -1832,8 +1990,9 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
             )
           ) : selectedMarket ? (
             <MarketDetails
-              key={`market:${selectedMarket.id}`}
+              key={`market:${selectedMarket.id}${selectedMarket.id === reviewsOf ? "#reviews" : ""}`}
               entry={selectedMarket}
+              showReviews={selectedMarket.id === reviewsOf}
               suggestedBy={suggestions.get(selectedMarket.id)}
               onInstalled={(id) => {
                 setTab("installed");

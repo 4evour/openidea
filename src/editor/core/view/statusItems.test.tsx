@@ -41,7 +41,7 @@ const { useEditorStatus, useTabs } = await import("../controller");
 const { useDocMeta, useOutline } = await import("../model/document");
 const { useProject } = await import("@/platform/project");
 const { clearProjectViewLead, setProjectViewLead, useEditorNavigation } = await import("@/workbench/contributions");
-const { Breadcrumbs, CodeBreadcrumbs } = await import("./StatusItems");
+const { Breadcrumbs, CodeBreadcrumbs, CaretStatus } = await import("./StatusItems");
 const { NavBarPopup, openNavBarPopup, useNavBarPopup } = await import("./NavBarPopup");
 const { useContextMenuStore } = await import("@/ui");
 const { clearBreadcrumbOverrides, useBreadcrumbOverrides } = await import("../breadcrumbs");
@@ -169,6 +169,32 @@ describe("caret-driven status widgets", () => {
     const crumbs = screen.getByRole("navigation", { name: "Breadcrumbs" }).textContent!;
     expect(crumbs).toContain("script");
     expect(crumbs).toContain("size");
+  });
+
+  it("keeps the code breadcrumbs strip mounted when the caret leaves a symbol or the outline temporarily empties", () => {
+    useProject.setState({
+      settings: { editor: { breadcrumbs: { show: true, placement: "bottom" } } } as never,
+    });
+    useOutline.setState({ [PATH]: [item("Orders", 2, 10)] });
+    act(() => useEditorStatus.setState({ status: caret(5, 0) }));
+    const view = render(<CodeBreadcrumbs path={PATH} tabId="t1" position="bottom" />);
+    try {
+      expect(screen.getByRole("navigation", { name: "Code breadcrumbs" })).toHaveTextContent("Orders");
+
+      // Caret moves outside any symbol (e.g. blank lines at file bottom): strip stays mounted.
+      act(() => useEditorStatus.setState({ status: caret(25, 0) }));
+      expect(screen.getByRole("navigation", { name: "Code breadcrumbs" })).toHaveTextContent("");
+
+      // Outline temporarily empties while editing a syntax error: strip still stays mounted.
+      act(() => useOutline.setState({ [PATH]: [] }));
+      expect(screen.getByRole("navigation", { name: "Code breadcrumbs" })).toHaveTextContent("");
+
+      // Switching to a different file with no outline hides the strip.
+      view.rerender(<CodeBreadcrumbs path="/p/notes.txt" tabId="t1" position="bottom" />);
+      expect(screen.queryByRole("navigation", { name: "Code breadcrumbs" })).toBeNull();
+    } finally {
+      view.unmount();
+    }
   });
 });
 
@@ -536,5 +562,37 @@ describe("code breadcrumb symbol chooser", () => {
     const view = render(<CodeBreadcrumbs path={PATH} tabId="t1" position="bottom" />);
     expect(screen.queryByRole("navigation", { name: "Code breadcrumbs" })).toBeNull();
     view.unmount();
+  });
+});
+
+describe("CaretStatus", () => {
+  afterEach(() => {
+    useEditorStatus.setState({ status: null });
+  });
+
+  it("updates the caret text without re-rendering on caret moves", () => {
+    useEditorStatus.setState({ status: caret(1, 2) });
+    const commits = vi.fn();
+    render(
+      <Profiler id="caret" onRender={commits}>
+        <CaretStatus />
+      </Profiler>,
+    );
+    const button = screen.getByRole("button", { name: "2:3" });
+    const initialCommits = commits.mock.calls.length;
+
+    act(() => useEditorStatus.setState({ status: caret(4, 7) }));
+    expect(screen.getByRole("button", { name: "5:8" })).toBe(button);
+    expect(commits.mock.calls.length).toBe(initialCommits);
+
+    act(() => useEditorStatus.setState({ status: { ...caret(4, 7), selectedChars: 5, selectedLines: 2, carets: 1 } }));
+    expect(button.textContent).toBe("5:8 (5 chars, 2 line breaks)");
+    expect(commits.mock.calls.length).toBe(initialCommits);
+
+    act(() => useEditorStatus.setState({ status: { ...caret(0, 0), carets: 2 } }));
+    expect(button.textContent).toBe("2 carets");
+
+    act(() => useEditorStatus.setState({ status: null }));
+    expect(screen.queryByRole("button", { name: /carets|:/ })).toBeNull();
   });
 });

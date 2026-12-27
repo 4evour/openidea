@@ -943,6 +943,17 @@ describe("Built-in executable overrides", () => {
     expect(commands.savedEnv.at(-1)).toEqual(["claude", {}]);
   });
 
+  it("keeps the other variables whole when one is edited", async () => {
+    const commands = new FakeCommands();
+    const env = { NODE_PATH: "C:\\a;B=c", CERT: "-----BEGIN-----\nabc\n-----END-----\n" };
+    commands.list = [{ ...claudeProvider("claude"), env: { ...env, LEVEL: "1" } }];
+    await openCommands(commands);
+    const field = screen.getByRole<HTMLInputElement>("textbox", { name: "Environment variables" });
+    fireEvent.change(field, { target: { value: field.value.replace("LEVEL=1", "LEVEL=2") } });
+    await act(async () => fireEvent.click(apply()));
+    expect(commands.savedEnv).toEqual([["claude", { ...env, LEVEL: "2" }]]);
+  });
+
   it("writes a Copilot GitHub account from the dropdown without storing a token or exposing the control variable", async () => {
     const commands = new FakeCommands();
     commands.copilotAuthStatus = vi.fn(async () => ({
@@ -1173,14 +1184,24 @@ describe("Built-in executable overrides", () => {
       // 1) Agent Sign In dialog (`copilot login`)
       fireEvent.click(await screen.findByRole("button", { name: "Sign In…" }));
       expect(await screen.findByRole("dialog", { name: "Sign In to GitHub Copilot" })).toBeInTheDocument();
+      expect(commands.loginSpawn).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByLabelText("GitHub Enterprise host"), { target: { value: "example.ghe.com" } });
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
       await waitFor(() =>
         expect(commands.loginSpawn).toHaveBeenCalledWith(
           "copilot",
           expect.any(Number),
           expect.any(Number),
           expect.any(Function),
+          "example.ghe.com",
         ),
       );
+      // A failed sign-in asks for the host again, with the one typed.
+      act(() => onLoginEvent?.({ type: "exited", code: 1 }));
+      fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+      expect(screen.getByLabelText("GitHub Enterprise host")).toHaveValue("example.ghe.com");
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      await waitFor(() => expect(commands.loginSpawn).toHaveBeenCalledTimes(2));
       act(() => {
         onLoginEvent?.({ type: "output", data: "Opening browser…\r\n" });
         onLoginEvent?.({ type: "exited", code: 0 });

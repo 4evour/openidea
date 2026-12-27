@@ -55,11 +55,13 @@ import { runWithExecutor } from "./executors";
 import { rerunFailedConfigs } from "./testing/rerun";
 import { formatDuration, frameworkFor, nodeOutput } from "./testing";
 import { TestStatusBar, TestTreeView } from "./TestTreeView";
-import { StackTracePanel, useStackTraces, type StackTraceTab } from "./stackTrace";
+import { useStackTraces, type StackTraceTab } from "./stackTrace";
+import { StackTracePanel } from "./StackTraceViews";
 import { ThreadDumpPanel } from "./threadDump/ThreadDumpPanel";
 import { isJvmRun } from "./threadDump/actions";
 import { isDotnetRun } from "./dotnetDiagnostics/actions";
 import { CountersPanel, GcHeapPanel } from "./dotnetDiagnostics/DotnetDiagnosticsPanels";
+import { ImportedTestsPanel } from "./ImportedTestsPanel";
 import { closeRunTab, runTabMenu } from "./runTabs";
 import { showApplicationUpdate, useApplicationUpdates } from "./applicationUpdate";
 import { isUpdatable } from "./updatePolicies";
@@ -786,6 +788,8 @@ export function RunView() {
           <CountersPanel key={id} tab={current.trace} />
         ) : current.trace.kind === "gcHeap" ? (
           <GcHeapPanel key={id} tab={current.trace} />
+        ) : current.trace.kind === "tests" ? (
+          <ImportedTestsPanel key={id} tab={current.trace} />
         ) : (
           <StackTracePanel key={id} tab={current.trace} />
         )}

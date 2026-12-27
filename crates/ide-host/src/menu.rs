@@ -174,6 +174,11 @@ pub const DYNAMIC_PLUGIN_TOOLS: &str = "pluginTools";
 pub const DYNAMIC_FLUTTER_BUILD: &str = "flutterBuild";
 /// Id (and `menu.` label key) of the Build › Flutter submenu.
 pub const FLUTTER_BUILD_MENU: &str = "build.flutter";
+/// Build › Android: Build APK, Build App Bundle and Clean Project, filled only when the project has
+/// Android modules with build variants. A submenu after Build › Flutter when it has items.
+pub const DYNAMIC_ANDROID_BUILD: &str = "androidBuild";
+/// Id (and `menu.` label key) of the Build › Android submenu.
+pub const ANDROID_BUILD_MENU: &str = "build.android";
 /// Build › Xcode: Clean Build Folder and Delete DerivedData, filled only when the project has
 /// Xcode schemes. A submenu after Build › Flutter when it has items, like it.
 pub const DYNAMIC_XCODE_BUILD: &str = "xcodeBuild";
@@ -190,6 +195,7 @@ pub const CMAKE_BUILD_MENU: &str = "build.cmake";
 pub fn dynamic_submenu(slot: &str) -> Option<(&'static str, &'static str)> {
     match slot {
         DYNAMIC_FLUTTER_BUILD => Some((FLUTTER_BUILD_MENU, "Flutter")),
+        DYNAMIC_ANDROID_BUILD => Some((ANDROID_BUILD_MENU, "Android")),
         DYNAMIC_XCODE_BUILD => Some((XCODE_BUILD_MENU, "Xcode")),
         DYNAMIC_CMAKE_BUILD => Some((CMAKE_BUILD_MENU, "CMake")),
         _ => None,
@@ -310,7 +316,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
             vec![act("file.newProjectsSettings", "Settings for New Projects…")],
         ),
         SEP,
-        act("file.togglePowerSave", "Power Save Mode"),
+        toggle("file.togglePowerSave", "Power Save Mode"),
     ];
     if !mac {
         // macOS keeps Settings… and Quit in the application menu.
@@ -332,6 +338,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
             SEP,
             act("find.usages", "Find Usages"),
             act("find.showUsages", "Show Usages"),
+            act("find.usagesSettings", "Find Usages Settings…"),
         ],
     );
     let macros = || {
@@ -430,6 +437,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
                 "appearance",
                 "Appearance",
                 vec![
+                    act("view.togglePresentationMode", "Enter Presentation Mode"),
                     act("editor.toggleZen", "Enter Distraction Free Mode"),
                     act("view.toggleZenMode", "Enter Zen Mode"),
                     act("window.toggleFullScreen", "Toggle Full Screen"),
@@ -548,6 +556,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
             ),
             act("code.parameterInfo", "Parameter Info"),
             act("code.quickDocumentation", "Quick Documentation"),
+            act("code.externalDocumentation", "External Documentation"),
             act("code.expressionTypeInfo", "Expression Type Info"),
             act("code.showErrorDescription", "Error Description"),
             act("editor.contextInfo", "Context Info"),
@@ -625,6 +634,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
                 "Analyze Code",
                 vec![
                     act("analyze.inspectFile", "Inspect Current File"),
+                    act("analyze.runInspectionByName", "Run Inspection by Name…"),
                     act("analyze.locateDuplicates", "Locate Duplicates…"),
                 ],
             ),
@@ -656,6 +666,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
             act("refactor.move", "Move…"),
             act("project.copyElement", "Copy…"),
             act("refactor.safeDelete", "Safe Delete…"),
+            act("refactor.invertBoolean", "Invert Boolean…"),
         ],
     ));
 
@@ -664,6 +675,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
         "Build",
         vec![
             Entry::Dynamic(DYNAMIC_FLUTTER_BUILD),
+            Entry::Dynamic(DYNAMIC_ANDROID_BUILD),
             Entry::Dynamic(DYNAMIC_XCODE_BUILD),
             Entry::Dynamic(DYNAMIC_CMAKE_BUILD),
             act("build.buildProject", "Build Project"),
@@ -694,6 +706,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
             act("run.editConfigs", "Edit Configurations…"),
             act("run.updateApplication", "Update Application"),
             act("debug.attachToProcess", "Attach to Process…"),
+            act("debug.openCoreDump", "Open Core Dump…"),
             SEP,
             act("debug.resume", "Resume Program"),
             act("debug.pause", "Pause Program"),
@@ -716,6 +729,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
                 vec![act("debug.reloadChangedClasses", "Reload Changed Classes")],
             ),
             SEP,
+            act("coverage.generateReport", "Generate Coverage Report…"),
             act("coverage.hide", "Hide Coverage"),
             SEP,
             act("debug.toggleBreakpoint", "Toggle Line Breakpoint"),
@@ -859,6 +873,11 @@ pub fn spec(os: Os) -> Vec<Entry> {
         act("db.newDataSource", "New Data Source…"),
         act("db.openConsole", "Open Query Console"),
         SEP,
+        act("java.generateJavadoc", "Generate Javadoc…"),
+        act("java.jshellConsole", "JShell Console"),
+        SEP,
+        act("markdown.exportHtml", "Export Markdown File to HTML…"),
+        SEP,
         act("ssh.startSession", "Start SSH Session…"),
         act("ssh.configurations", "SSH Configurations…"),
         sub(
@@ -880,6 +899,8 @@ pub fn spec(os: Os) -> Vec<Entry> {
                 act("deployment.configure", "Configuration…"),
             ],
         ),
+        SEP,
+        sub("xmlActions", "XML Actions", vec![act("xml.generateDtd", "Generate DTD from XML File")]),
         SEP,
         act("vim.toggle", "Vim"),
         Entry::Dynamic(DYNAMIC_PLUGIN_TOOLS),

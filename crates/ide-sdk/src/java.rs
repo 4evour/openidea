@@ -112,7 +112,7 @@ static JAVA_PROBES: Mutex<BTreeMap<PathBuf, JavaProbe>> = Mutex::new(BTreeMap::n
 /// run of a JDK can be slow: Rosetta translates an x86_64 JDK on Apple silicon, and
 /// malware scans check a freshly downloaded one. Excluded, a project's JDK 8 leaves its
 /// `JavaSE-1.8` to a newer JDK, and APIs JDK 8 has (`jdk.nashorn`) stop resolving.
-const JAVA_PROBE_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(8) } else { Duration::from_secs(30) };
+const JAVA_PROBE_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(15) } else { Duration::from_secs(30) };
 
 /// Metadata can describe a JDK built for another architecture. Probe the executable
 /// before giving it to JDT, with a short cache shared by server and project selection.
@@ -1160,7 +1160,7 @@ mod tests {
                 "not-executable" => std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o644)).unwrap(),
                 "missing-javac" => std::fs::remove_file(bad.home.join("bin/javac")).unwrap(),
                 "jre" => std::fs::write(bad.home.join("release"), "JAVA_VERSION=\"25\"\nIMAGE_TYPE=\"JRE\"\n").unwrap(),
-                "timeout" => std::fs::write(&java, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap(),
+                "timeout" => std::fs::write(&java, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap(),
                 _ => unreachable!(),
             }
             let installed = [bad.clone(), server.clone()];
@@ -1199,7 +1199,7 @@ mod tests {
         std::fs::write(
             &java,
             format!(
-                "#!/bin/sh\necho >> '{}'\n[ -f '{}' ] && exec /bin/sleep 10\nexit 0\n",
+                "#!/bin/sh\necho >> '{}'\n[ -f '{}' ] && exec /bin/sleep 30\nexit 0\n",
                 probes.display(),
                 busy.display()
             ),
@@ -1945,7 +1945,7 @@ pub fn usages_bundle(data_dir: &Path) -> Option<PathBuf> {
     install_bundle(
         data_dir,
         "java-usages",
-        "1.22.0",
+        "1.23.0",
         include_bytes!("../../../java/java-usages/openidea-java-usages.jar"),
     )
 }
@@ -2083,7 +2083,7 @@ pub fn jvm_inspect_bundle(data_dir: &Path) -> Option<PathBuf> {
     install_bundle(
         data_dir,
         "jvm-inspect",
-        "1.2.0",
+        "1.3.0",
         include_bytes!("../../../java/jvm-inspect/openidea-jvm-inspect.jar"),
     )
 }
@@ -2179,7 +2179,7 @@ mod usages_bundle_tests {
             std::fs::write(dir.path().join(name), b"old").unwrap();
         }
         let jar = super::jvm_inspect_bundle(dir.path()).unwrap();
-        assert_eq!(jar, dir.path().join("jvm-inspect-1.2.0.jar"));
+        assert_eq!(jar, dir.path().join("jvm-inspect-1.3.0.jar"));
         assert_eq!(std::fs::read(&jar).unwrap(), include_bytes!("../../../java/jvm-inspect/openidea-jvm-inspect.jar"));
         assert!(!dir.path().join("jvm-inspect-0.9.0.jar").exists());
         assert_eq!(std::fs::read(dir.path().join("java-usages-1.7.0.jar")).unwrap(), b"old");

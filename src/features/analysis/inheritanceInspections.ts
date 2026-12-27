@@ -62,6 +62,7 @@ import {
   type PythonMethodFacts,
   type Range,
 } from "@/platform/ipc";
+import { pythonFactsOf } from "./pythonFacts";
 import { isSuppressed, suppressControls, type FactsOf } from "./pythonSuppression";
 import { makeMethodStatic, makeStaticChanges } from "./makeStatic";
 
@@ -171,8 +172,8 @@ class ProjectView {
     const subclasses = await this.deps.subclasses();
     const seen = new Set<string>();
     const queue = [cls.decl];
-    while (queue.length) {
-      for (const sub of subclasses.get(declarationKey(queue.shift()!)) ?? []) {
+    for (const decl of queue) {
+      for (const sub of subclasses.get(declarationKey(decl)) ?? []) {
         const key = declarationKey(sub);
         if (seen.has(key)) continue;
         seen.add(key);
@@ -579,10 +580,7 @@ export function pythonInheritanceExtension(ctx: EditorDocContext): Extension {
           setFileDiagnostics(ctx.path, SOURCE, []);
           return;
         }
-        const [facts, project] = await Promise.all([
-          lspRequest(() => commands.docPythonFacts(ctx.doc)),
-          projectPythonIndex(),
-        ]);
+        const [facts, project] = await Promise.all([pythonFactsOf(ctx.doc, text), projectPythonIndex()]);
         const found = await inheritanceDiagnostics({
           path: ctx.path,
           outline,

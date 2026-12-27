@@ -195,7 +195,8 @@ export interface EditorOutlineNode {
 
 export interface EditorOutline {
   nodes: EditorOutlineNode[];
-  navigate: (id: string) => void;
+  /** Shows `id`; `focus` is false while selecting to autoscroll, true (the default) on explicit activation. */
+  navigate: (id: string, focus?: boolean) => void;
 }
 
 export const useEditorOutlines = create<{ byTab: ReadonlyMap<string, EditorOutline> }>(() => ({ byTab: new Map() }));
@@ -697,7 +698,7 @@ export interface EditorService {
   /** Doc id + cursor of the focused text editor. */
   activeCursor(): { doc: number; path: string; line: number; col: number; offset: number } | null;
   /** Save all dirty documents; rejects with the failures once every save was tried. */
-  saveAll(opts?: { skipUntitled?: boolean }): Promise<void>;
+  saveAll(opts?: { skipUntitled?: boolean; written?: Set<string> }): Promise<void>;
   /** The encoding of an open document (as its status bar shows it); undefined when `path` is not open. */
   openEncoding?(path: string): string | undefined;
   /** Copies an open file's current buffer to `target`; null when `path` is not open in an editor. */
@@ -921,19 +922,22 @@ export function useOccurrenceNavigator(toolWindow: string | null, nav: Occurrenc
 
 export interface EditorBanner {
   text: string;
-  level?: "info" | "warning";
+  level?: "info" | "warning" | "error";
+  /** External text and action labels are displayed verbatim with their source. */
+  source?: string;
+  dismiss?: () => void;
   /** Icon name (`ui/icons`); defaults to the level's icon. */
   icon?: string;
   /** Links on the right ("Install", "Ignore"). */
-  actions?: Array<{ label: string; run: () => void }>;
+  actions?: Array<{ id?: string; label: string; icon?: string; tooltip?: string; run: () => void }>;
 }
 
 export interface EditorBannerContribution {
   id: string;
   /** Lower first. */
   order?: number;
-  /** A React hook (may read stores), called for each open text editor's file. */
-  useBanner(path: string): EditorBanner | null;
+  /** A React hook (may read stores), called for each open text editor's file and tab. */
+  useBanner(path: string, tabId?: string): EditorBanner | null;
 }
 
 export const useEditorBanners = create<{ banners: Map<string, EditorBannerContribution> }>(() => ({

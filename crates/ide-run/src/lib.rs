@@ -37,7 +37,7 @@ pub use detect::cmake::{build_configs as cmake_build_configs, file_api as cmake_
 pub use process::{CondaEnvironment, DetachedProcessKills, DirectStop, ProcessManager, RunClient, StartOptions};
 pub use utf8::OutputDecoder;
 #[cfg(windows)]
-pub use windows_console::run_interrupt_helper;
+pub use windows_console::{interrupt, run_interrupt_helper};
 
 use ide_core::{IdeResult, RunId};
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,10 @@ pub struct RunExtras {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[specta(optional)]
     pub emulate_terminal: bool,
+    /// "Run with elevated privileges": start the process as administrator (UAC on Windows).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[specta(optional)]
+    pub elevated: bool,
     /// Shell command line run on Stop before the process is signalled (e.g. `docker stop <name>`),
     /// with the run's working directory and environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +259,7 @@ impl Default for RunExtras {
             open_tool_window: None,
             focus_tool_window: false,
             emulate_terminal: false,
+            elevated: false,
             stop_command: None,
             target: None,
             compose_override: None,
@@ -304,8 +309,12 @@ pub struct RunAttach {
 
 pub use external::{EXTERNAL_PREFIX, ExternalDetection, is_plugin_owned, set_external_detection};
 
+/// What a Python run gets unless its configuration sets it: unbuffered output, and the variable
+/// loguru, colorama and others read to print colours although the console is a pipe.
+pub const PYTHON_ENV: [(&str, &str); 2] = [("PYTHONUNBUFFERED", "1"), ("PYCHARM_HOSTED", "1")];
+
 /// Kinds whose command is a Python interpreter (or a runner of one): they get the project
-/// interpreter, `PYTHONUNBUFFERED` and the interpreter paths on `PYTHONPATH`.
+/// interpreter, `PYTHON_ENV` and the interpreter paths on `PYTHONPATH`.
 pub fn is_python_kind(kind: &str) -> bool {
     matches!(kind, "python" | "pytest" | "unittest" | "doctest" | "django-test" | "flask" | "fastapi" | "celery")
 }
@@ -352,12 +361,14 @@ pub fn detect_cmake(
     cmake: &ide_core::settings::CMakeSettings,
     toolchains: &[ide_core::settings::Toolchain],
     skip_dir: &dyn Fn(&Path) -> bool,
+    linked: &[PathBuf],
 ) -> Vec<RunConfig> {
-    detect::detect_cmake_only(root, cmake, toolchains, skip_dir)
+    detect::detect_cmake_only(root, cmake, toolchains, &detect::Search::new(skip_dir, linked))
 }
 
 /// Like [`detect_with_cmake`], skipping subdirectories for which `skip_dir` returns `true`
 /// (user-excluded folders, Project Structure excludes, and detected linked worktrees).
+/// The projects in `linked` folders are listed too, wherever they are.
 /// Pass `None` for `excluded_poms` to skip Maven discovery entirely.
 pub fn detect_with_cmake_skipping(
     root: &Path,
@@ -365,8 +376,9 @@ pub fn detect_with_cmake_skipping(
     cmake: &ide_core::settings::CMakeSettings,
     toolchains: &[ide_core::settings::Toolchain],
     skip_dir: &dyn Fn(&Path) -> bool,
+    linked: &[PathBuf],
 ) -> Vec<RunConfig> {
-    detect::detect_with_cmake_skipping(root, excluded_poms, cmake, toolchains, skip_dir)
+    detect::detect_with_cmake_skipping(root, excluded_poms, cmake, toolchains, &detect::Search::new(skip_dir, linked))
 }
 
 /// Saved configurations (and removed ids) of the active CMake profile that still carry the ids
@@ -412,6 +424,16 @@ pub fn refresh_saved_cmake_profiles(saved: &mut [RunConfig], detected: &[RunConf
 /// Configurations of the Maven / Gradle builds a user linked explicitly, at any depth below `root` or outside it.
 pub fn detect_builds(root: &Path, maven: &[PathBuf], gradle: &[PathBuf]) -> Vec<RunConfig> {
     detect::detect_builds(root, maven, gradle)
+}
+
+/// Configurations linking `dir` (Project Structure's `linkedProjects`) would add, whatever is linked now.
+pub fn detect_linkable(
+    root: &Path,
+    dir: &Path,
+    cmake: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+) -> Vec<RunConfig> {
+    detect::detect_linkable(root, dir, cmake, toolchains)
 }
 
 /// Reads `<root>/.openidea/run.toml`; a missing file yields no configs.
@@ -467,6 +489,12 @@ fn strings(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>)
 /// Complete environment for a preparatory tool belonging to this run configuration.
 pub fn resolved_env(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
     process::resolved_env(root, config)
+}
+
+/// What `config` sets for its process: its `.env` files, its own variables and the search path
+/// its program is found on. Unlike [`resolved_env`], without the inherited variables.
+pub fn configured_env(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
+    process::configured_env(root, config)
 }
 
 /// Run configurations from another IDE's project file (`.vscode/launch.json`), not yet saved:

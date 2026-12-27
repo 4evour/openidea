@@ -190,6 +190,10 @@ pub struct AgentTask {
     /// Model the task runs on (its `model` setting), when known.
     pub model: Option<String>,
     pub status: AgentStatus,
+    /// The task's own turn has ended; only its subagents work or wait for input.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[specta(optional)]
+    pub turn_ended: bool,
     pub isolation: Isolation,
     /// Directory the agent works in (the worktree, or the project root).
     pub cwd: IpcPath,
@@ -313,9 +317,30 @@ pub struct AgentSessionStats {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTokens {
+    /// Everything the model read, the cached part included.
     pub input: u32,
     pub cached: u32,
     pub output: u32,
+}
+
+impl AgentTokens {
+    /// `[input, cached, output]`, as agents count them.
+    pub(crate) fn of(counts: [u64; 3]) -> Self {
+        let [input, cached, output] = counts.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        Self { input, cached, output }
+    }
+
+    /// What the running `total` grew by since it was `seen`; `None` when it started over.
+    pub(crate) fn since(total: [u64; 3], seen: [u64; 3]) -> Option<Self> {
+        let grown = |i: usize| total[i].checked_sub(seen[i]);
+        Some(Self::of([grown(0)?, grown(1)?, grown(2)?]))
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.cached = self.cached.saturating_add(other.cached);
+        self.output = self.output.saturating_add(other.output);
+    }
 }
 
 /// One `usage_update` the agent published: its standard fields plus the token counters
@@ -367,6 +392,20 @@ pub struct AgentBackgroundTask {
     pub description: String,
     /// When the client first saw it (ms since the epoch).
     pub started_ms: f64,
+    /// The agent writes its output to a file, which `agent_background_output` reads.
+    #[serde(default)]
+    pub has_output: bool,
+}
+
+/// What a background task has printed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBackgroundOutput {
+    pub text: String,
+    /// Where the next read goes on (a byte offset in the output).
+    pub end: f64,
+    /// `text` is the last part of the output and replaces what was read before.
+    pub reset: bool,
 }
 
 /// An API request the agent is about to retry.
@@ -935,6 +974,18 @@ pub struct McpInvocationRecord {
     pub turn_index: u32,
 }
 
+/// How full a subagent's context window is, as its agent reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSubagentContext {
+    /// Tokens in its context window, as its latest request counted them.
+    pub used: u32,
+    /// Size of its model's context window, when known.
+    #[serde(default)]
+    #[specta(optional)]
+    pub size: Option<u32>,
+}
+
 /// One item of a task's conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -975,6 +1026,9 @@ pub enum AgentEntry {
     },
     Agent {
         text: String,
+        /// When the agent started this message (ms since the epoch); `None` in tasks saved before or replayed history.
+        #[serde(default)]
+        sent_ms: Option<f64>,
     },
     /// A question that can be answered while the agent keeps working, or after the turn ends.
     Question {
@@ -1049,6 +1103,14 @@ pub enum AgentEntry {
         tools: u32,
         /// Title of its latest tool call.
         activity: Option<String>,
+        /// The model it runs on, as its agent reports it.
+        #[serde(default)]
+        #[specta(optional)]
+        model: Option<String>,
+        /// Its context use, as its agent reports it.
+        #[serde(default)]
+        #[specta(optional)]
+        context: Option<AgentSubagentContext>,
         started_ms: f64,
         /// When it last stopped working; `None` while it works.
         ended_ms: Option<f64>,
@@ -1056,10 +1118,7 @@ pub enum AgentEntry {
         cancellable: bool,
     },
     /// A message between sessions in a subagent's conversation: its task (`incoming`) or its report.
-    Message {
-        incoming: bool,
-        text: String,
-    },
+    Message { incoming: bool, text: String },
     Permission {
         id: u32,
         title: String,
@@ -1372,7 +1431,7 @@ pub struct AgentBatchCreated {
 }
 
 /// A file the task changed: against [`AgentTask::base_commit`], or against `HEAD` in the
-/// grouped view.
+/// grouped view. A file already changed as the task started is compared with how it was then.
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentChange {
@@ -1385,6 +1444,11 @@ pub struct AgentChange {
     pub old_path: Option<String>,
     /// The repository the file is in, when the task's project holds nested repositories.
     pub repo: Option<IpcPath>,
+    /// True when this change is shown for inspection only (for example, pre-existing or branch
+    /// changes in an external linked worktree) and cannot be rolled back by this task.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[specta(optional)]
+    pub read_only: bool,
 }
 
 /// A commit made while the task ran, with the files it changed against its first parent.
@@ -1415,10 +1479,11 @@ pub struct AgentTurnSummary {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentChangesView {
-    /// Everything since the commit the task started from.
+    /// Everything since the task started: against the commit then, or the user's uncommitted
+    /// version of the file.
     #[default]
     SinceStart,
-    /// The uncommitted files against `HEAD`; commits made since the start stay.
+    /// The uncommitted files, as [`AgentChanges`] compares them; commits made since the start stay.
     Group,
     /// What the last turn changed, against the checkout as that turn started.
     LastTurn,
@@ -1430,6 +1495,16 @@ pub enum AgentChangesView {
 pub struct AgentChanges {
     /// Files changed against `HEAD`, less those changed before the task started and untouched since.
     pub uncommitted: Vec<AgentChange>,
+    /// The `rel_path`s among `uncommitted` that are compared with, and roll back to, how the task
+    /// found them: they had uncommitted edits then, and no commit made since changed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[specta(optional)]
+    pub from_start: Vec<String>,
+    /// The `rel_path`s among `uncommitted` whose rollback to `HEAD` also drops edits from before
+    /// the task: they are still in the file, and the commits made since left them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[specta(optional)]
+    pub drops_earlier_edits: Vec<String>,
     /// Commits from the task's start (exclusive) to `HEAD` (inclusive), newest first. Empty
     /// for tasks working in the project's own checkout.
     pub commits: Vec<AgentCommit>,
@@ -1479,6 +1554,9 @@ pub struct AgentTaskGroup {
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AgentEvent {
+    Review {
+        files: Vec<crate::review::AgentReviewFile>,
+    },
     TaskOrganization {
         revision: u32,
         organization: Box<AgentTaskOrganization>,
@@ -2127,6 +2205,12 @@ pub struct AgentPluginCapabilities {
     /// Language server commands (`.lsp.json`, `lsp.json`, a manifest's `lspServers`) the agent starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lsp_commands: Vec<String>,
+    /// Commands the agent keeps running in the background (`monitors/monitors.json`, a manifest's `monitors`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monitor_commands: Vec<String>,
+    /// Copilot extensions (JavaScript modules Copilot CLI runs with Node.js), by path in the plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
     #[serde(default)]
     pub has_lsp: bool,
     #[serde(default)]
@@ -2134,7 +2218,7 @@ pub struct AgentPluginCapabilities {
     /// Harnesses that have native non-portable components (hooks, subagents, canvases/apps, LSP) in this bundle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_harnesses: Vec<String>,
-    /// Deterministic BLAKE3 hex digest of executable capabilities (`stdio_commands`, `lsp_commands` and `hook_files` contents).
+    /// Deterministic BLAKE3 hex digest of executable capabilities (`stdio_commands`, `lsp_commands`, `monitor_commands`, `extensions` and `hook_files` contents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(optional)]
     pub capability_hash: Option<String>,

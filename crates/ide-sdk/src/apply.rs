@@ -474,6 +474,27 @@ fn resolve_gradle_command(root: &Path, build_dir: &Path, s: &Settings, use_wrapp
         .unwrap_or_else(|| name.into())
 }
 
+/// The launcher for a run configuration whose command names a Gradle wrapper that can't start:
+/// `*.jar` rules in `.gitignore` often leave `gradle-wrapper.jar` out of a repository. `None` keeps
+/// the configuration's own command line, so the wrapper runs or its error names the missing jar.
+fn launcher_for_jarless_wrapper(root: &Path, build_dir: &Path, command: &str, s: &Settings) -> Option<PathBuf> {
+    let path = Path::new(command);
+    if !is_wrapper(path.file_name().and_then(|n| n.to_str())) {
+        return None;
+    }
+    let wrapper = if path.is_absolute() { path.to_path_buf() } else { build_dir.join(path) };
+    if wrapper.parent().is_some_and(|dir| dir.join("gradle/wrapper/gradle-wrapper.jar").is_file()) {
+        return None;
+    }
+    // The wrapper policy's fallback; a wrapper again means it had nothing better to run.
+    let launcher = gradle_command(root, build_dir, s);
+    (!is_wrapper(launcher.file_name().and_then(|n| n.to_str()))).then_some(launcher)
+}
+
+fn is_wrapper(name: Option<&str>) -> bool {
+    matches!(name, Some("gradlew") | Some("gradlew.bat"))
+}
+
 /// `bin/gradle` of the distribution `gradle/wrapper/gradle-wrapper.properties` names, once the
 /// wrapper has unpacked it in `<gradle_user_home>/wrapper/dists` (and marked it complete).
 fn unpacked_wrapper_distribution(build_dir: &Path, gradle_user_home: &Path) -> Option<PathBuf> {
@@ -842,16 +863,47 @@ pub fn prepare_maven_run_in(config: &mut RunConfig, root: &Path, fallback: Optio
 /// The user `settings.xml` from settings, else the existing one `-s` in `.mvn/maven.config`
 /// names, as `mvn` reads it; `None` = Maven's default (`~/.m2/settings.xml`).
 fn maven_user_settings(root: &Path, m: &ide_core::settings::MavenSettings) -> Option<PathBuf> {
-    setting_path(root, &m.user_settings).or_else(|| ide_core::maven_config::MavenConfig::user_settings_in(root))
+    maven_user_settings_in(root, root, m)
 }
 
-/// The Maven local repository from settings: the configured one, else `<localRepository>` of
-/// the user `settings.xml` ([`maven_user_settings`]), else `~/.m2/repository` (Maven reads no
-/// other user settings then); `None` = Maven's default.
+/// [`maven_user_settings`] of the Maven project in `dir`, one of those of the project at `root`.
+fn maven_user_settings_in(root: &Path, dir: &Path, m: &ide_core::settings::MavenSettings) -> Option<PathBuf> {
+    setting_path(root, &m.user_settings).or_else(|| ide_core::maven_config::MavenConfig::user_settings_in(dir))
+}
+
+/// The local repository the Maven options of the project at `root` name
+/// ([`MavenConfig::local_repository_in`]). Gradle builds don't read them.
+///
+/// [`MavenConfig::local_repository_in`]: ide_core::maven_config::MavenConfig::local_repository_in
+pub fn project_maven_repository(root: &Path) -> Option<PathBuf> {
+    // `pom.xml` is the first of them.
+    let manifest = crate::libraries::JAVA_MANIFESTS.iter().find(|name| root.join(name).is_file());
+    if manifest.is_some_and(|name| *name != "pom.xml") {
+        return None;
+    }
+    maven_options_repository(root)
+}
+
+/// The local repository the options of a Maven run in `root` name.
+fn maven_options_repository(root: &Path) -> Option<PathBuf> {
+    let var = |name: &str| ide_core::process::host_var_os_in(root, name);
+    ide_core::maven_config::MavenConfig::local_repository_in(root, &crate::home_dir()?, var)
+}
+
+/// The Maven local repository: the one configured in Settings, else the one the project's Maven
+/// options name, else `<localRepository>` of the user `settings.xml` ([`maven_user_settings`]),
+/// else `~/.m2/repository` (Maven reads no other user settings then); `None` = Maven's default.
 pub fn maven_local_repository(root: &Path, s: &Settings) -> Option<PathBuf> {
+    maven_local_repository_in(root, root, s)
+}
+
+/// [`maven_local_repository`] of the Maven project in `dir`, one of those of the project at `root`.
+pub fn maven_local_repository_in(root: &Path, dir: &Path, s: &Settings) -> Option<PathBuf> {
     let m = &s.languages.java.maven;
-    setting_path(root, &m.local_repository).or_else(|| {
-        let file = maven_user_settings(root, m)?;
+    // Another folder than `root` is known to be a Maven project's, also with a `pom-*.xml` beside a Gradle build.
+    let own = || if dir == root { project_maven_repository(root) } else { maven_options_repository(dir) };
+    setting_path(root, &m.local_repository).or_else(own).or_else(|| {
+        let file = maven_user_settings_in(root, dir, m)?;
         let home = crate::home_dir()?;
         Some(settings_local_repository(&file, &home).unwrap_or_else(|| home.join(".m2").join("repository")))
     })
@@ -875,11 +927,11 @@ pub(crate) fn default_maven_repository_in(home: &Path) -> Option<PathBuf> {
     Some(settings_local_repository(&m2.join("settings.xml"), home).unwrap_or_else(|| m2.join("repository")))
 }
 
-/// `<localRepository>` of a Maven `settings.xml`, with `${user.home}` expanded.
+/// Use the build model's expansion but don't pass unresolved placeholders to language servers.
 fn settings_local_repository(file: &Path, home: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(file).ok()?;
     let repo = crate::java::xml_value(&crate::lombok::strip_xml_comments(&text), "localRepository")?;
-    let repo = repo.replace("${user.home}", &home.to_string_lossy());
+    let repo = ide_core::maven_config::expand_local_repository(&repo, home);
     (!repo.is_empty() && !repo.contains("${")).then(|| PathBuf::from(repo))
 }
 
@@ -905,16 +957,17 @@ pub(crate) fn with_local_repository(settings_xml: &str, repo: &str) -> Option<St
     }
     let start = find_tag(&masked, "<settings", 0)?;
     let end = start + masked[start..].find('>')?;
-    if masked[..end].ends_with('/') {
-        return None;
+    if let Some(open) = masked[..end].strip_suffix('/') {
+        let open = settings_xml[..open.len()].trim_end();
+        return Some(format!("{open}>{element}</settings>{}", &settings_xml[end + 1..]));
     }
     Some(format!("{}{element}{}", &settings_xml[..=end], &settings_xml[end + 1..]))
 }
 
 /// The user settings m2e (the JDTLS Maven import) reads, as a file and its text: the user
-/// `settings.xml` ([`maven_user_settings`]), else `~/.m2/settings.xml`, with the configured local
-/// repository as its `<localRepository>`. m2e reads mirrors, servers and the local
-/// repository from this file only, never from `-Dmaven.repo.local`, which is how the IDE's
+/// `settings.xml` ([`maven_user_settings`]), else `~/.m2/settings.xml`, with the local
+/// repository of Settings or the project's Maven options as its `<localRepository>`. m2e reads
+/// mirrors, servers and the local repository from this file only, never from `-Dmaven.repo.local`, which is how the IDE's
 /// own `mvn` runs get the configured repository (#1739). The file is `None` when there is none.
 pub(crate) fn m2e_user_settings(root: &Path, s: &Settings, home: &Path) -> (Option<PathBuf>, String) {
     let m = &s.languages.java.maven;
@@ -924,7 +977,7 @@ pub(crate) fn m2e_user_settings(root: &Path, s: &Settings, home: &Path) -> (Opti
         .as_ref()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .unwrap_or_else(|| "<settings>\n</settings>\n".into());
-    match setting_path(root, &m.local_repository) {
+    match setting_path(root, &m.local_repository).or_else(|| project_maven_repository(root)) {
         Some(repo) => {
             let merged = with_local_repository(&text, &repo.to_string_lossy());
             (file, merged.unwrap_or(text))
@@ -950,6 +1003,18 @@ fn write_m2e_settings(root: &Path, text: &str) -> Option<PathBuf> {
 /// one, else a derived copy under `<root>/.openidea/`. `None` = m2e's default applies.
 pub fn maven_user_settings_for_m2e(root: &Path, s: &Settings) -> Option<PathBuf> {
     maven_user_settings_for_m2e_in(root, s, &crate::home_dir().unwrap_or_default())
+}
+
+/// The user `settings.xml` java-analyzer should use for Maven imports. When the IDE overrides
+/// the local repository, use the derived settings file that preserves mirrors and credentials
+/// while pointing Maven at that repository; otherwise pass through the settings file selected
+/// by Settings or `.mvn/maven.config`.
+pub fn maven_user_settings_for_java_analyzer(root: &Path, s: &Settings) -> Option<PathBuf> {
+    if setting_path(root, &s.languages.java.maven.local_repository).is_some() {
+        maven_user_settings_for_m2e(root, s)
+    } else {
+        maven_user_settings(root, &s.languages.java.maven)
+    }
 }
 
 pub(crate) fn maven_user_settings_for_m2e_in(root: &Path, s: &Settings, home: &Path) -> Option<PathBuf> {
@@ -1423,6 +1488,15 @@ pub fn tool_command(root: &Path, s: &Settings, command: &str) -> Option<PathBuf>
     custom.or_else(|| flutter_sdk_tool(root, s, command))
 }
 
+/// The Ruff language server executable: Tools › Tools path, else the Ruff formatter page's path.
+fn ruff_server_command(root: &Path, s: &Settings) -> Option<PathBuf> {
+    if s.tool_path("ruff").is_some() {
+        tool_command(root, s, "ruff")
+    } else {
+        setting_path(root, &s.languages.ruff.path)
+    }
+}
+
 /// `flutter` / `dart` of the Flutter SDK in Settings › Languages & Frameworks › Flutter, else
 /// `None` (the search path). Dart is the SDK's own (`bin/cache/dart-sdk`), else its `bin/dart`
 /// wrapper, which downloads it on first use.
@@ -1491,6 +1565,23 @@ pub fn configure_java_analyzer_libraries(cfg: &mut LanguageServerConfig, root: &
     }
 }
 
+/// Has java-analyzer not look for projects in `folders` (absolute), besides those its own options
+/// name. An empty list is sent too: leaving it out would keep the previous one.
+pub fn configure_java_analyzer_exclusions(cfg: &mut LanguageServerConfig, folders: Vec<PathBuf>) {
+    const KEY: &str = "excludedFolders";
+    if cfg.name != "java-analyzer" || cfg.settings.as_ref().is_some_and(|s| !s.is_object()) {
+        return;
+    }
+    let own = cfg.settings.as_ref().and_then(|s| s.get(KEY)).cloned().or_else(|| {
+        let options = serde_json::to_value(cfg.initialization_options.as_ref()?).ok()?;
+        options.get(KEY).cloned()
+    });
+    let mut all = own.and_then(|own| own.as_array().cloned()).unwrap_or_default();
+    all.extend(folders.into_iter().map(|folder| json!(folder)));
+    let settings = cfg.settings.get_or_insert_with(|| json!({}));
+    settings[KEY] = Value::Array(all);
+}
+
 /// Folders below `root` with a Maven or Gradle build file. java-analyzer gives a library only to
 /// the module a request names (a parent's submodules don't inherit it), so each one is named.
 fn build_module_dirs(root: &Path) -> Vec<PathBuf> {
@@ -1530,7 +1621,12 @@ pub fn configure_server_with_trust(
     let trusted = trust.is_trusted();
     let ts_root = trust.ts_root(root);
     let mut path_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(custom) = tool_command(root, s, &cfg.command) {
+    let custom = if cfg.name == "ruff" && cfg.command == "ruff" {
+        ruff_server_command(root, s)
+    } else {
+        tool_command(root, s, &cfg.command)
+    };
+    if let Some(custom) = custom {
         // An executable chosen from a Node.js installation (`~/.nvm/versions/node/v26/bin/tsc`,
         // its `npx`) runs on that Node: its `#!/usr/bin/env node` finds the `node` beside it.
         if let Some(bin) = custom.parent().filter(|bin| bin.join(exe("node")).is_file()) {
@@ -1643,6 +1739,9 @@ pub fn configure_server_with_trust(
         if !layer.is_empty() {
             merge_init_options(cfg, Value::Object(layer));
         }
+        if let Some(features) = crate::cargo_features::analysis_options(root, server_root, s) {
+            merge_init_options(cfg, features);
+        }
         if let Some((bin, toolchain)) = rust_bin(root, s) {
             path_dirs.push(bin);
             if let Some(t) = toolchain {
@@ -1697,8 +1796,9 @@ pub fn configure_server_with_trust(
     }
 
     // These import the build by running `mvn` and `gradle` from `PATH` when the project has no
-    // wrapper: give them the ones the IDE's own builds use.
-    if trusted && ["kotlin-lsp", "kotlin-language-server", "metals"].contains(&name) {
+    // wrapper: give them the ones the IDE's own builds use. java-analyzer uses the same Maven
+    // lookup when it needs to fetch a dependency during import.
+    if trusted && ["java-analyzer", "kotlin-lsp", "kotlin-language-server", "metals"].contains(&name) {
         let gradle = resolve_gradle_command(root, server_root, s, false);
         let tools = [plain_maven(root, s), Some(gradle).filter(|p| p.is_file())];
         path_dirs.extend(tools.iter().flatten().filter_map(|tool| tool.parent()).map(Path::to_path_buf));
@@ -2111,9 +2211,20 @@ pub fn server_command_paths<'a>(
     servers
         .into_iter()
         .filter_map(|server| {
-            let command = s.language_servers.get(&server.name)?.command.trim();
-            let path = command.contains(['/', '\\']).then(|| setting_path(root, command))??;
-            Some((server.command.clone(), path))
+            let configured = s.language_servers.get(&server.name).map_or("", |ls| ls.command.trim());
+            if configured.contains(['/', '\\']) {
+                let path = setting_path(root, configured)?;
+                return Some((server.command.clone(), path));
+            }
+            // The Ruff server follows the Ruff formatter page's path when Tools › Tools leaves it empty.
+            if server.name == "ruff"
+                && (configured.is_empty() || configured == server.command)
+                && s.tool_path("ruff").is_none()
+                && let Some(path) = setting_path(root, &s.languages.ruff.path)
+            {
+                return Some((server.command.clone(), path));
+            }
+            None
         })
         .collect()
 }
@@ -2619,6 +2730,8 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 let build_dir = c.cwd.as_ref().map(|p| root.join(p.as_ref())).unwrap_or_else(|| root.to_path_buf());
                 if matches!(c.command.as_str(), "gradle" | "gradle.bat") {
                     c.command = resolve_gradle_command(root, &build_dir, s, false).to_string_lossy().into_owned();
+                } else if let Some(launcher) = launcher_for_jarless_wrapper(root, &build_dir, &c.command, s) {
+                    c.command = launcher.to_string_lossy().into_owned();
                 }
                 let env = gradle_build_env(root, &build_dir, &c.command, s, None);
                 apply_java_home(c, &env, java_home_is_derived(c));
@@ -3476,7 +3589,11 @@ mod maven_linkage_tests {
         std::fs::write(&settings, "<settings><localRepository>${user.home}/m2repo</localRepository></settings>")
             .unwrap();
         assert_eq!(default_maven_repository_in(home), Some(home.join("m2repo")));
-        std::fs::write(&settings, "<settings><localRepository>${env.REPO}</localRepository></settings>").unwrap();
+        std::fs::write(
+            &settings,
+            "<settings><localRepository>${env.OPENIDEA_TEST_UNSET_MAVEN_REPOSITORY}</localRepository></settings>",
+        )
+        .unwrap();
         assert_eq!(default_maven_repository_in(home), Some(home.join(".m2/repository")));
     }
 

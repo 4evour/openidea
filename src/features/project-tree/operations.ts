@@ -19,8 +19,8 @@ import { deleteNotice, deleteToTrash, overwriteNotice } from "@/workbench/trashD
 import { hostTrash, type TrashSupport } from "@/platform/trash";
 import { osClipboard } from "./clipboard";
 import { lastFileRefactoring, nextFileOperation, runFileRefactoring, undoFileRefactoring } from "./fileRefactor";
-import { openFileRefactorDialog, rememberedOptions } from "./FileRefactorDialogs";
-import { beginLocalImport, projectFs } from "./fs";
+import { openFileRefactorDialog, rememberedOptions } from "./fileRefactorState";
+import { beginCopy, beginDelete, beginLocalImport, projectFs } from "./fs";
 import { renameCopiedJavaType } from "./javaCopy";
 import { javaPackageAt, pastedJavaClass, withJavaPackage } from "./javaPaste";
 import { currentRoots } from "@/platform/projectRoots";
@@ -182,8 +182,23 @@ export async function openFile(
   }
 }
 
+/**
+ * The file a project view node stands for, when Jump to Source or its row opens it: a file's own
+ * path, the project or solution file of a generated root (`menuPath`), or the file of a leaf node
+ * (a project reference's `.csproj`).
+ */
+export function jumpFile(node: ProjectNode): string | null {
+  if (node.placeholder || node.virtualFolder) return null;
+  if (node.menuPath) return node.menuPath;
+  if (node.target) return node.target;
+  return node.dir || node.group ? null : node.path;
+}
+
 export function openSelection() {
-  for (const n of selectedNodes()) if (!n.dir) void openFile(n.path);
+  for (const n of selectedNodes()) {
+    const file = jumpFile(n);
+    if (file) void openFile(file);
+  }
 }
 
 /** Files among the selected nodes, for actions that open them. */
@@ -524,6 +539,7 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
   const top = new Set(paths);
   const folders = nodes.filter((n) => n.dir && top.has(n.path)).length;
   const files = nodes.filter((n) => !n.dir && top.has(n.path)).map((n) => n.path);
+  const subpackages = nodes.some((n) => n.subpackages && top.has(n.path));
   // IDEA's Delete dialog: "Safe delete (with usage search)", remembered.
   const searchable = files.length > 0 && files.length <= SAFE_DELETE_MAX_FILES;
   const trash = await hostTrash();
@@ -540,7 +556,11 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
       Fragment,
       null,
       deleteQuestion(paths, folders > 0),
-      ...deleteNotice(trash).flatMap((line) => [createElement("br"), line]),
+      ...[
+        // Flattened, the subpackages are rows of their own.
+        ...(subpackages ? [tx`Subpackages are deleted too.`] : []),
+        ...deleteNotice(trash),
+      ].flatMap((line) => [createElement("br"), line]),
     ),
   });
   if (!answer) return;
@@ -555,7 +575,15 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
   const rows = visibleNodes();
   const fs = projectFs(root);
   // Snapshots and errors keep path order for Undo.
-  const result = await deleteToTrash(paths, (p, permanent) => fs.delete(p, permanent), permanently);
+  const task = beginDelete(paths.length);
+  const result = await deleteToTrash(
+    paths,
+    (p, permanent) => {
+      task.start(p);
+      return fs.delete(p, permanent);
+    },
+    permanently,
+  ).finally(() => task.finish());
   const deleted = result.deleted.map(({ path, value }) => ({ path, restore: value }));
   const parents = new Set(deleted.map(({ path }) => parentOf(path)));
   const errors = result.failed.map(({ path, error }) => `${nameOf(path)}: ${errorMessage(error)}`);
@@ -975,7 +1003,7 @@ export async function transfer(
   let first: string | null = null;
   const newName = name;
   const local = source !== "project";
-  const upload = local && isRemoteWindow() ? beginLocalImport() : undefined;
+  const upload = local && isRemoteWindow();
   const ask = local && !(paths.length === 1 && newName);
   const conflicts = ask ? paths.filter((p) => isTaken(nameOf(p))) : [];
   const own = new Set<string>();
@@ -1000,9 +1028,11 @@ export async function transfer(
   let conflictsLeft = conflicts.length - own.size;
   const trash: TrashSupport = conflictsLeft > 0 ? await hostTrash() : "trash";
   let forAll: ConflictChoice | null = null;
+  const copies: { from: string; to: string; dir: boolean }[] = [];
+  const task = upload ? beginLocalImport() : beginCopy(paths.length);
   try {
     for (const src of paths) {
-      if (upload?.cancelled) break;
+      if (task.cancelled) break;
       const name = nameOf(src);
       if (!upload && isSameOrInside(target, src) && target !== parentOf(src) && src !== target) {
         errors.push(`${name}: cannot copy a folder into itself`);
@@ -1031,7 +1061,7 @@ export async function transfer(
       const to = joinPath(target, finalName);
       try {
         if (local) {
-          const write = () => fs.importLocal(src, to, upload);
+          const write = () => fs.importLocal(src, to, task);
           // oxlint-disable-next-line no-await-in-loop -- cancellation is checked per source; each import feeds the taken-name set
           const skipped = await (replace ? replaceFile(to, write, trash) : write());
           // Kept when asked to delete it permanently.
@@ -1039,21 +1069,35 @@ export async function transfer(
           errors.push(...skipped);
           if (replace && skipped.length) continue;
         } else {
-          // oxlint-disable-next-line no-await-in-loop -- copies pick conflict-free names from the shared taken set
-          await fs.copy(src, to);
-          if (!srcIsDir)
-            // oxlint-disable-next-line no-await-in-loop -- the Java type rename follows this copy, before the next source
-            await renameCopiedJavaType(src, to).catch(() => undefined);
+          copies.push({ from: src, to, dir: srcIsDir });
         }
         taken.add(caseInsensitive ? finalName.toLowerCase() : finalName);
-        first ??= to;
+        if (local) first ??= to;
       } catch (e) {
         if (isCancelled(e)) break;
         errors.push(`${name}: ${errorMessage(e)}`);
       }
     }
+    if (copies.length && !task.cancelled) {
+      const failed = await fs.copyAll(
+        copies.map(({ from, to }) => ({ from, to })),
+        task,
+      );
+      for (const [i, { from, to, dir }] of copies.entries()) {
+        const error = failed[i];
+        if (error) {
+          if (error.kind !== "cancelled") errors.push(`${nameOf(from)}: ${error.message}`);
+          continue;
+        }
+        // oxlint-disable-next-line no-await-in-loop -- one copied type is renamed at a time
+        if (!dir) await renameCopiedJavaType(from, to).catch(() => undefined);
+        first ??= to;
+      }
+    }
+  } catch (e) {
+    if (!isCancelled(e)) errors.push(errorMessage(e));
   } finally {
-    upload?.finish();
+    task.finish();
   }
   if (errors.length)
     notifications().notify({ level: "error", title: "Some items could not be copied", body: errors.join("\n") });

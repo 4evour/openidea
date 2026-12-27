@@ -14,15 +14,16 @@ import {
   type MenuItem,
   type TreeHandle,
 } from "@/ui";
+import { promptInput } from "@/workbench/inputDialogs";
 import { formatMessage, tx } from "@/platform/i18n";
 import { fontWeightOf } from "@/platform/editorSettings";
 import { resolveMonoFont } from "@/platform/fonts";
-import { useProject } from "@/platform/project";
+import { basename, useProject } from "@/platform/project";
 import { activeEditor } from "@/editor/api";
 import { notifications } from "@/workbench/contributions";
 import { executeAction } from "@/platform/actions";
 import { addFieldWatchpoint } from "../breakpoints/special";
-import { methodAt } from "../breakpoints/symbols";
+import { startsMethod } from "../breakpoints/symbols";
 import {
   activeSession,
   addWatch,
@@ -38,9 +39,17 @@ import {
 } from "../state";
 import { shortcutLabel } from "@/platform/keymap";
 import { blurDebugView, focusDebugView } from "./focusedView";
-import { openEvaluateDialog, openMarkObjectDialog, openTableView, useOverlays } from "./popoverStore";
+import { openEvaluateDialog, openMarkObjectDialog, openTableView } from "./popoverStore";
 import { isJvmDebugAdapter, markableObject, markForValue, unmarkObject, useObjectMarks } from "../objectMarks";
 import { canPinField, isPinnedField, pinnedFirst, togglePinnedField, usePinnedFields } from "../pinnedFields";
+import {
+  addInlineWatch,
+  editInlineWatch,
+  placeOfFrame,
+  removeInlineWatch,
+  type InlineWatch,
+  type WatchPlace,
+} from "../inlineWatches";
 import { isTableType } from "../tableView";
 import { jumpToTypeSource, typeSourceName } from "../memory/jumpToClass";
 import { classifyValue, oneLine, shownValue, sortVariables } from "../values";
@@ -49,7 +58,14 @@ import { workflowSettings } from "@/platform/workflowSettings";
 import styles from "./VariablesView.module.css";
 
 export type VarRoot =
-  | { key: string; kind: "eval" | "watch"; name: string; variable: Variable | null; error: string | null }
+  | {
+      key: string;
+      kind: "eval" | "watch";
+      name: string;
+      variable: Variable | null;
+      error: string | null;
+      inlineWatch?: InlineWatch;
+    }
   | { key: string; kind: "scope"; name: string; reference: number; expensive: boolean }
   /** `container`: variablesReference of the scope / object holding the variable (for Set Value). */
   | { key: string; kind: "var"; variable: Variable; container?: number };
@@ -72,6 +88,8 @@ interface VarNode {
   ownerType: string | null;
   /** Where the value points to or is stored, for View Memory. */
   memoryReference?: string | null;
+  /** The watch is shown on an editor line. */
+  inlineWatch?: InlineWatch;
 }
 
 function fromRoot(r: VarRoot): VarNode {
@@ -108,6 +126,7 @@ function fromRoot(r: VarRoot): VarNode {
         lazy: !!r.variable?.lazy,
         ownerType: null,
         memoryReference: r.variable?.memoryReference,
+        inlineWatch: r.inlineWatch,
       };
   }
 }
@@ -225,6 +244,7 @@ function computeLazy(session: DebugSessionId, node: VarNode): Promise<VarNode> {
     (v) => ({
       ...fromVariable(node.key, v, node.container, node.depth0, node.ownerType),
       kind: node.kind,
+      inlineWatch: node.inlineWatch,
       lazy: false,
     }),
     (e) => ({ ...node, lazy: false, reference: 0, error: e instanceof Error ? e.message : String(e) }),
@@ -247,6 +267,8 @@ export interface VariablesViewProps {
   defaultExpanded?: readonly string[];
   /** Keyboard focus goes to the tree on mount. */
   autoFocus?: boolean;
+  /** Where Add as Inline Watch puts a watch; on the selected frame's execution line by default. */
+  watchPlace?: WatchPlace;
   "aria-label"?: string;
   className?: string;
 }
@@ -258,6 +280,7 @@ export function VariablesView({
   changes,
   defaultExpanded,
   autoFocus,
+  watchPlace,
   className,
   ...aria
 }: VariablesViewProps) {
@@ -278,6 +301,24 @@ export function VariablesView({
     () => children && new Map([...children].map(([key, list]) => [key, pinnedFirst(list, pins)])),
     [children, pins],
   );
+
+  const shown = useRef({ session, generation });
+  useLayoutEffect(() => {
+    shown.current = { session, generation };
+  });
+  /**
+   * The session to ask while the rows of this render are still the ones shown; null once another
+   * stop, frame, session or value replaced them. The adapter forgets a stop's references and may
+   * give them to other objects: a menu opened earlier asks nothing, a late answer is dropped.
+   */
+  const live = useCallback(
+    () => (shown.current.session === session && shown.current.generation === generation ? session : null),
+    [session, generation],
+  );
+  /** For a menu item that asks the adapter, or goes by the selected frame. */
+  const whileLive = (run: () => void) => () => {
+    if (live() != null) run();
+  };
 
   const nodes = useMemo(
     () =>
@@ -314,12 +355,14 @@ export function VariablesView({
 
   const resolve = useCallback(
     async (node: VarNode): Promise<VarNode> => {
-      if (session == null || !node.lazy) return node;
-      const next = await computeLazy(session, node);
+      const s = live();
+      if (s == null || !node.lazy) return node;
+      const next = await computeLazy(s, node);
+      if (live() == null) return node;
       setCache((c) => withResolved(c, generation, next));
       return next;
     },
-    [session, generation],
+    [live, generation],
   );
 
   const load = useCallback(
@@ -335,7 +378,7 @@ export function VariablesView({
         // Opening a lazy row computes its value first: its own reference holds only that value.
         if (opened.lazy) computed = await computeLazy(session, opened);
         const node = computed ?? opened;
-        if (node.reference > 0) {
+        if (node.reference > 0 && live() != null) {
           const raw = await call(commands.debugVariables(session, node.reference));
           const vars = workflowSettings().debugger.sortValues ? sortVariables(raw) : raw;
           const seen = new Map<string, number>();
@@ -352,6 +395,7 @@ export function VariablesView({
         loading.current.delete(tag);
       }
       setCache((c) => {
+        if (live() == null) return c;
         const base = computed
           ? withResolved(c, generation, computed)
           : c.gen === generation
@@ -360,7 +404,7 @@ export function VariablesView({
         return { ...base, map: new Map(base.map).set(key, list) };
       });
     },
-    [session, generation],
+    [session, generation, live],
   );
 
   // Re-load children of nodes that stay expanded across steps (and non-expensive scopes on first show).
@@ -374,12 +418,18 @@ export function VariablesView({
   const [editing, setEditing] = useState<{ key: string; value: string; error: string | null } | null>(null);
   const [valuePopup, setValuePopup] = useState<VarNode | null>(null);
   const editable = (n: VarNode | undefined): n is VarNode =>
-    !!n && session != null && (n.kind === "var" || n.kind === "watch") && (n.container > 0 || !!n.evaluateName);
-  const startEdit = (n: VarNode) => setEditing({ key: n.key, value: n.value, error: null });
+    !!n &&
+    session != null &&
+    !sessionSupports("coreDump") &&
+    (n.kind === "var" || n.kind === "watch") &&
+    (n.container > 0 || !!n.evaluateName);
+  // A menu opened earlier, or F2, may ask when the values can no longer be set.
+  const startEdit = (n: VarNode) =>
+    latest.current.session != null && setEditing({ key: n.key, value: n.value, error: null });
   const commitEdit = async () => {
     const e = editing;
     const node = e ? byKey.get(e.key) : undefined;
-    if (!e || !node) return setEditing(null);
+    if (!e || !node || !editable(node)) return setEditing(null);
     if (e.value === node.value) {
       setEditing(null);
       tree.current?.focus();
@@ -413,7 +463,7 @@ export function VariablesView({
     },
     jumpToSource: () => {
       const node = leadNode();
-      if (node) void jumpToDeclaration(node);
+      if (node && latest.current.session != null) void jumpToDeclaration(node);
     },
     jumpToTypeSource: () => {
       const typeName = typeSourceOf(leadNode());
@@ -421,7 +471,7 @@ export function VariablesView({
     },
     moveWatch: (delta: -1 | 1) => {
       const node = leadNode();
-      if (node?.kind === "watch" && !latest.current.editing) moveWatchRow(node, delta);
+      if (node?.kind === "watch" && !node.inlineWatch && !latest.current.editing) moveWatchRow(node, delta);
     },
     markObject: () => {
       if (latest.current.editing) return;
@@ -456,8 +506,9 @@ export function VariablesView({
   /** The text Copy Value puts on the clipboard, or `undefined` after reporting why it cannot be read. */
   const fullValue = async (row: VarNode, failure: string) => {
     const node = await resolve(row);
+    const s = live();
     let text = node.value;
-    const paused = session != null ? useDebug.getState().sessions[session] : undefined;
+    const paused = s != null ? useDebug.getState().sessions[s] : undefined;
     // A long string, or a structure's summary, arrives cut short; evaluating it for the
     // clipboard returns all of it (a structure only where the adapter has a clipboard form).
     const clipboard =
@@ -471,9 +522,9 @@ export function VariablesView({
         : null;
     if (clipboard != null) {
       text = clipboard;
-    } else if (session != null && node.reference > 0) {
+    } else if (s != null && node.reference > 0) {
       try {
-        text = await valueText(node, (ref) => call(commands.debugVariables(session, ref)));
+        text = await valueText(node, (ref) => call(commands.debugVariables(s, ref)));
       } catch (e) {
         notifications().notify({
           group: "run",
@@ -515,7 +566,14 @@ export function VariablesView({
     if (!node || node.kind === "message" || node.kind === "scope") return;
     e.preventDefault();
     const items: MenuItem[] = [];
-    if (node.kind === "watch") {
+    const { inlineWatch } = node;
+    if (inlineWatch) {
+      items.push(
+        { label: "Edit Inline Watch…", icon: "edit", run: () => void promptInlineWatch(inlineWatch) },
+        { label: "Remove Inline Watch", icon: "minus", run: () => removeInlineWatch(inlineWatch.id) },
+        { kind: "separator" },
+      );
+    } else if (node.kind === "watch") {
       const watches = useDebug.getState().watches;
       const index = watches.indexOf(node.name);
       items.push(
@@ -538,10 +596,11 @@ export function VariablesView({
         { kind: "separator" },
       );
     }
-    if (editable(node)) items.push({ label: "Set Value…", icon: "edit", shortcut: "F2", run: () => startEdit(node) });
+    if (editable(node))
+      items.push({ label: "Set Value…", icon: "edit", shortcut: "F2", run: whileLive(() => startEdit(node)) });
     const tableExpression = node.evaluateName;
     if (tableExpression && session != null && isTableType(node.typeName) && pausedIn(session)?.adapter === "debugpy")
-      items.push({ label: "View as Table", run: () => openTableView(tableExpression, session) });
+      items.push({ label: "View as Table", run: whileLive(() => openTableView(tableExpression, session)) });
     items.push(
       { label: "Copy Value", icon: "copy", run: () => void copyValue(node) },
       { label: "Compare Value with Clipboard", icon: "diff", run: () => void compareValueWithClipboard(node) },
@@ -550,8 +609,7 @@ export function VariablesView({
 
     const expressionActions: MenuItem[] = [];
     const expression = node.evaluateName;
-    // Not in the Evaluate dialog's own result tree: the dialog is already open.
-    if (expression && pausedIn(session) && !useOverlays.getState().evaluate)
+    if (expression && pausedIn(session))
       expressionActions.push({
         label: "Evaluate Expression…",
         shortcut: shortcutLabel("debug.evaluate"),
@@ -559,11 +617,18 @@ export function VariablesView({
       });
     if (node.kind === "var" && expression)
       expressionActions.push({ label: "Add to Watches", icon: "eye", run: () => addWatch(expression) });
+    const place = watchPlace ?? placeOfFrame(pausedFrame(session));
+    if (node.kind === "var" && expression && pausedIn(session) && place)
+      expressionActions.push({
+        label: "Add as Inline Watch",
+        icon: "eye",
+        run: () => addInlineWatch(place.path, place.line, expression),
+      });
     if (canWatch(node))
       expressionActions.push({
         label: "Add Field Watchpoint",
         icon: "breakpoint-field",
-        run: () => void addWatchpointFor(session!, node),
+        run: whileLive(() => void addWatchpointFor(session!, node)),
       });
     const markable = markTarget(node, session, sessionAdapter);
     if (markable) {
@@ -593,22 +658,22 @@ export function VariablesView({
       });
     if (expressionActions.length) items.push({ kind: "separator" }, ...expressionActions);
     const memoryReference = node.memoryReference;
-    if (memoryReference && sessionSupports("readMemory"))
+    if (memoryReference && session != null && sessionSupports("readMemory"))
       items.push({
         label: "View Memory",
         icon: "file-binary",
-        run: () => void executeAction("debug.viewMemory", memoryReference),
+        run: whileLive(() => void executeAction("debug.viewMemory", memoryReference)),
       });
 
-    items.push(
-      { kind: "separator" },
-      {
+    const typeName = typeSourceOf(node);
+    if (session != null || typeName) items.push({ kind: "separator" });
+    // Goes to the selected frame, which another stop's values are not from.
+    if (session != null)
+      items.push({
         label: "Jump to Source",
         shortcut: shortcutLabel("debug.jumpToSource", "F4"),
-        run: () => void jumpToDeclaration(node),
-      },
-    );
-    const typeName = typeSourceOf(node);
+        run: whileLive(() => void jumpToDeclaration(node)),
+      });
     if (typeName)
       items.push({
         label: "Jump to Type Source",
@@ -625,7 +690,8 @@ export function VariablesView({
     if (e.key !== "Delete" && e.key !== "Backspace") return;
     if (node?.kind === "watch") {
       e.preventDefault();
-      removeWatch(node.name);
+      if (node.inlineWatch) removeInlineWatch(node.inlineWatch.id);
+      else removeWatch(node.name);
     }
   };
 
@@ -652,7 +718,7 @@ export function VariablesView({
         getKey={(n) => n.key}
         getLabel={(n) => n.name}
         getChildren={(n) => shownChildren?.get(n.key)}
-        isExpandable={(n) => n.reference > 0}
+        isExpandable={(n) => n.reference > 0 && (session != null || !!children?.has(n.key))}
         loadChildren={(n) => load(n)}
         expanded={expanded}
         onExpandedChange={(next) => setExpanded(next)}
@@ -682,7 +748,7 @@ export function VariablesView({
               changed={isChanged(n)}
               mark={!n.error ? markForValue(sessionMarks, n.value, n.typeName, jvmSession) : null}
               onShowValue={setValuePopup}
-              onResolve={(n) => void resolve(n)}
+              onResolve={session != null ? (n) => void resolve(n) : undefined}
             />
           )
         }
@@ -696,6 +762,16 @@ export function VariablesView({
 function pausedIn(session: DebugSessionId | null) {
   const s = session != null ? useDebug.getState().sessions[session] : undefined;
   return s?.status === "paused" ? rootOf(s) : null;
+}
+
+function pausedFrame(session: DebugSessionId | null) {
+  const s = session != null ? useDebug.getState().sessions[session] : undefined;
+  return s?.status === "paused" ? s.frames.find((f) => f.id === s.selectedFrame) : undefined;
+}
+
+async function promptInlineWatch({ id, expression }: InlineWatch) {
+  const next = await promptInput({ title: tx("Edit Inline Watch"), label: tx("Expression:"), initial: expression });
+  if (next) editInlineWatch(id, next);
 }
 
 function valueContents(text: string) {
@@ -875,6 +951,11 @@ function VarPrefix({
           >
             {evaluation ? oneLine(node.name) : node.name}
           </span>
+          {node.inlineWatch && (
+            <span className={styles.message}>
+              {basename(node.inlineWatch.path)}:{node.inlineWatch.line + 1}
+            </span>
+          )}
           <span className={styles.eq}>=</span>
         </>
       )}
@@ -895,7 +976,8 @@ function VarRow({
   changed: boolean;
   mark: string | null;
   onShowValue: (node: VarNode) => void;
-  onResolve: (node: VarNode) => void;
+  /** Computes a lazy value; not offered when nothing more can be read. */
+  onResolve?: (node: VarNode) => void;
 }) {
   const valueRef = useRef<HTMLSpanElement>(null);
   const [overflow, setOverflow] = useState(false);
@@ -946,7 +1028,7 @@ function VarRow({
             <span ref={valueRef} className={clsx(styles.value, kind && styles[kind])} title={node.value}>
               {oneLine(shown.text)}
             </span>
-            {node.lazy && (
+            {node.lazy && onResolve && (
               <button
                 type="button"
                 className={styles.showValue}
@@ -1032,7 +1114,7 @@ async function jumpToDeclaration(node: VarNode) {
   for (let n = Math.min(frame.line, lines.length - 1); n >= 0; n--) {
     const m = re.exec(lines[n]!);
     if (m) found = { line: n, col: m.index + m[1]!.length };
-    if (methodAt(ed.ctx.language, lines, n)) break;
+    if (startsMethod(ed.ctx.language, lines, n)) break;
   }
   if (!found) return;
   const pos = doc.line(found.line + 1).from + found.col;

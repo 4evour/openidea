@@ -1,8 +1,9 @@
 /**
  * Live templates (⌘J, Tab expansion, Surround With ⌥⌘T), postfix completion
- * (`expr.if` …), Emmet (Tab expansion, Update Tag with Emmet) and file
+ * (`expr.if` …), Emmet (Tab expansion, Surround With, Update Tag with Emmet) and file
  * templates ("New ▸ …").
  */
+import { lazyWhen } from "@/ui";
 import { registerActions, type Action } from "@/platform/actions";
 import { getContext } from "@/platform/context";
 import { activeEditor, registerEditorContribution } from "@/editor/api";
@@ -13,17 +14,10 @@ import {
   hasRunConfiguration,
   type MenuGroupContext,
 } from "@/workbench/contributions";
-import {
-  insertLiveTemplate,
-  saveAsLiveTemplate,
-  surroundTarget,
-  surroundWith,
-  templateEditorExtension,
-  templateTarget,
-} from "./editor";
-import { ChooserHost } from "./popup/Chooser";
-import { NewFileDialogHost, openNewFileDialog } from "./files/NewFileDialog";
-import { SaveFileTemplateDialogHost, openSaveFileTemplateDialog } from "./files/SaveFileTemplateDialog";
+import { templateTarget } from "./target";
+import { openNewFileDialog, useNewFile } from "./files/newFileState";
+import { openResourceBundleDialog, useResourceBundle } from "./files/resourceBundleState";
+import { openSaveFileTemplateDialog, useSaveFileTemplate } from "./files/saveTemplateState";
 import { defaultDirectory } from "./files/create";
 import { availableFileTemplates, fileTemplates, useFileTemplates, watchTemplateProject } from "./files/store";
 import type { FileTemplate } from "./files/model";
@@ -32,9 +26,44 @@ import { syncTemplatesFromStorage } from "./sync";
 import { EDIT_POINT_LANGUAGES, moveToEditPoint } from "./emmet/editPoints";
 import { tagAtCaret, updateTag } from "./emmet/editor";
 import { loadEmmet } from "./emmet/model";
-import { promptAbbreviation, UpdateTagDialogHost } from "./emmet/UpdateTagDialog";
+import { useEmmetSettings, watchEmmetSettings } from "./emmet/store";
+import { promptAbbreviation, usePrompt } from "./emmet/abbreviationPrompt";
 import { tx, txPart } from "@/platform/i18n";
 import type { ProjectType } from "@/ui/projectType";
+import { useChooser } from "./popup/store";
+import {
+  insertLiveTemplate,
+  saveAsLiveTemplate,
+  surroundTarget,
+  surroundWith,
+  templateEditorExtension,
+} from "./editor";
+
+const ChooserHost = lazyWhen(
+  () => useChooser((s) => s.request !== null),
+  () => import("./popup/Chooser").then((m) => m.ChooserHost),
+  { prefetch: true },
+);
+
+const AbbreviationDialogHost = lazyWhen(
+  () => usePrompt((s) => s.pending !== null),
+  () => import("./emmet/AbbreviationDialog").then((m) => m.AbbreviationDialogHost),
+);
+
+const SaveFileTemplateDialogHost = lazyWhen(
+  () => useSaveFileTemplate((s) => s.request !== null),
+  () => import("./files/SaveFileTemplateDialog").then((m) => m.SaveFileTemplateDialogHost),
+);
+
+const ResourceBundleDialogHost = lazyWhen(
+  () => useResourceBundle((s) => s.directory !== null),
+  () => import("./files/ResourceBundleDialog").then((m) => m.ResourceBundleDialogHost),
+);
+
+const NewFileDialogHost = lazyWhen(
+  () => useNewFile((s) => s.request !== null),
+  () => import("./files/NewFileDialog").then((m) => m.NewFileDialogHost),
+);
 
 const EDITOR_WHEN = "textEditorActive && !editorReadOnly && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus";
 const EDIT_POINT_WHEN = `textEditorActive && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus && (${EDIT_POINT_LANGUAGES.map((id) => `editorLangId == ${id}`).join(" || ")})`;
@@ -47,6 +76,7 @@ const templateActionEnabled = () => !diffPaneFocus() || !!templateTarget();
 const MARKUP_PATH = /\.(html?|xhtml|shtml|vue|svelte|xml)$/i;
 
 async function updateTagWithEmmet() {
+  if (!useEmmetSettings.getState().enabled) return;
   const target = templateTarget();
   if (!target) return;
   const tag = tagAtCaret(target.view, target.ctx.language);
@@ -54,7 +84,14 @@ async function updateTagWithEmmet() {
     notifications().notify({ level: "info", title: "No tag at the caret", key: "emmet-update-tag" });
     return;
   }
-  const [abbreviation] = await Promise.all([promptAbbreviation(tag), loadEmmet()]);
+  const [abbreviation] = await Promise.all([
+    promptAbbreviation({
+      title: "Update Tag with Emmet",
+      label: tx`Abbreviation for <${tag}>, e.g.`,
+      example: "section.card#main[data-x=1]",
+    }),
+    loadEmmet(),
+  ]);
   target.view.focus();
   if (abbreviation && !updateTag(target.view, target.ctx.language, abbreviation))
     notifications().notify({
@@ -139,7 +176,13 @@ const templateProjectTypes: Partial<Record<string, readonly ProjectType[]>> = {
   "php-class": ["php"],
   java: ["maven", "gradle", "android"],
   kotlin: ["maven", "gradle", "android"],
+  "resource-bundle": ["maven", "gradle", "android"],
 };
+
+function fitsProject(id: string, known: MenuGroupContext["projectTypes"]): boolean {
+  const types = templateProjectTypes[id];
+  return !types || !known?.length || types.some((type) => known.includes(type));
+}
 
 /** New popup / New › entries: the enabled templates ("File" is the project view's own entry), then From Template…. */
 function registerNewMenuGroups(): () => void {
@@ -156,9 +199,7 @@ function registerNewMenuGroups(): () => void {
           .filter((t) => {
             if (t.id === "file") return false;
             if (t.id === "tomcat-context") return tomcat;
-            const types = templateProjectTypes[t.id];
-            const known = ctx.projectTypes;
-            return !types || !known?.length || types.some((type) => known.includes(type));
+            return fitsProject(t.id, ctx.projectTypes);
           })
           .map((t) => ({
             kind: "action",
@@ -168,6 +209,15 @@ function registerNewMenuGroups(): () => void {
             icon: templateIcon(t),
           }));
       },
+    }),
+    registerMenuGroup({
+      id: "templates.newResourceBundle",
+      menus: ["new"],
+      order: 20,
+      items: (_menu, ctx) =>
+        fitsProject("resource-bundle", ctx.projectTypes)
+          ? [{ kind: "action", action: "templates.newResourceBundle", arg: arg(ctx), label: "Resource Bundle" }]
+          : [],
     }),
     registerMenuGroup({
       id: "templates.newFromTemplate",
@@ -199,6 +249,7 @@ function registerFileTemplateActions(): () => void {
 
 export function activate(): () => void {
   const disposers = [
+    // Not loaded with the first editor: Tab typed before it arrived would indent instead of expanding.
     registerEditorContribution({
       id: "templates",
       order: 90,
@@ -207,8 +258,9 @@ export function activate(): () => void {
     }),
     registerOverlay({ id: "templates.chooser", component: ChooserHost }),
     registerOverlay({ id: "templates.newFile", component: NewFileDialogHost }),
+    registerOverlay({ id: "templates.newResourceBundle", component: ResourceBundleDialogHost }),
     registerOverlay({ id: "templates.saveFileAsTemplate", component: SaveFileTemplateDialogHost }),
-    registerOverlay({ id: "templates.emmetUpdateTag", component: UpdateTagDialogHost }),
+    registerOverlay({ id: "templates.emmetAbbreviation", component: AbbreviationDialogHost }),
     registerMenuGroup({
       id: "templates.emmet",
       menus: ["editor"],
@@ -294,6 +346,7 @@ export function activate(): () => void {
         title: "Update Tag with Emmet",
         category: "Code",
         when: `${EDITOR_WHEN} && (editorLangId == html || editorLangId == vue || editorLangId == svelte || editorLangId == xml)`,
+        enabled: () => useEmmetSettings.getState().enabled,
         keywords: ["emmet", "tag", "rename", "class", "attribute"],
         run: updateTagWithEmmet,
       },
@@ -320,10 +373,23 @@ export function activate(): () => void {
           });
         },
       },
+      {
+        id: "templates.newResourceBundle",
+        title: "New Resource Bundle…",
+        category: "File",
+        icon: "file-properties",
+        when: "projectOpen",
+        keywords: ["new", "create", "properties", "i18n", "locale", "messages"],
+        run: ({ arg }) => {
+          const directory = directoryOf(arg);
+          if (directory) openResourceBundleDialog(directory);
+        },
+      },
     ]),
     registerFileTemplateActions(),
     registerNewMenuGroups(),
     syncTemplatesFromStorage(),
+    watchEmmetSettings(loadEmmet),
     watchTemplateProject(),
   ];
   return () => disposers.reverse().forEach((d) => d());

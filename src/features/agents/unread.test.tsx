@@ -1,3 +1,4 @@
+import { conversationOf } from "@/test/conversation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { AgentEntry, AgentEvent, AgentProvider_Serialize, AgentTask } from "@/bindings";
@@ -16,6 +17,7 @@ import { chainNeighbour, loadSide } from "@/features/vcs/diffInput";
 import { openChangeDiff } from "./session/ChangesTab";
 import * as actions from "@/platform/actions";
 import { getContext } from "@/platform/context";
+import { useProject } from "@/platform/project";
 import { commands } from "@/platform/ipc";
 import { deferred } from "@/test/deferred";
 import feedbackStyles from "@/ui/Feedback.module.css";
@@ -38,6 +40,12 @@ import {
   updateComposer,
   useAgents,
 } from "./store";
+
+const playSound = vi.hoisted(() => vi.fn());
+vi.mock("@/platform/sound", async (original) => ({
+  ...(await original<typeof import("@/platform/sound")>()),
+  playSound,
+}));
 
 const backend = vi.hoisted(() => ({
   active: null as EditorInput | null,
@@ -75,6 +83,9 @@ vi.mock("@/platform/ipc", async (original) => ({
       status: "ok",
       data: view === "lastTurn" ? `before the last turn: ${path}` : `base of ${path}`,
     }),
+    get agentConversation() {
+      return conversationOf(this.agentEntries);
+    },
     agentEntries: async () => ({ status: "ok", data: await backend.entries }),
   },
 }));
@@ -329,6 +340,32 @@ describe("agent unread activity", () => {
     finished();
     expect([...useAgents.getState().unread]).toEqual(["one"]);
     expect(backend.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("plays the event's own sound and silences its notification, unless it is muted or in view", () => {
+    const settings = useProject.getState().settings;
+    const withMuted = (muted: { id: string }[]) =>
+      useProject.setState({
+        settings: { ...settings, notifications: { agentSounds: { finished: "chime" }, muted } } as typeof settings,
+      });
+    try {
+      withMuted([]);
+      finished();
+      expect(playSound).toHaveBeenCalledExactlyOnceWith("chime");
+      expect(backend.notify).toHaveBeenLastCalledWith(expect.objectContaining({ silent: true }));
+
+      emit({ type: "attention", task: "one", eventId: "one:input:1", reason: "input" });
+      expect(backend.notify).toHaveBeenLastCalledWith(expect.objectContaining({ silent: false }));
+
+      withMuted([{ id: "agent:one" }]);
+      emit({ type: "attention", task: "one", eventId: "one:finished:2", reason: "finished" });
+      withMuted([]);
+      show();
+      emit({ type: "attention", task: "one", eventId: "one:finished:3", reason: "finished" });
+      expect(playSound).toHaveBeenCalledTimes(1);
+    } finally {
+      useProject.setState({ settings });
+    }
   });
 
   it.each([
@@ -949,6 +986,21 @@ describe("the diff of an agent change", () => {
     expect(input.data.chain).toBeUndefined();
   });
 
+  it.each(["task", "turn"] as const)("says why the start of a file can't be shown (%s)", async (scope) => {
+    const message = "large.txt had changes of yours when the task started that weren't saved";
+    const read = vi.spyOn(commands, "agentBaseText").mockResolvedValue({
+      status: "error",
+      error: { kind: "invalidInput", message },
+    });
+    try {
+      await openChangeDiff(task("one"), "/project/large.txt", scope);
+      const { path, left } = backend.openInput.mock.lastCall![0].data;
+      await expect(loadSide(path, left)).rejects.toThrow(`Cannot show how this file was at the start: ${message}`);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("opens a file outside the change list on its own", async () => {
     useAgents.setState({ changes: new Map([["one", [change("/project/a.ts")]]]) });
     await openChangeDiff(task("one"), "/project/c.ts");
@@ -967,6 +1019,11 @@ describe("Send to Agent menus", () => {
       expect(send("editor")).toMatchObject({ arg: undefined });
       expect(send("editorTab")).toMatchObject({ arg: ["/p/a.ts"] });
       expect(send("projectView", [false, true])).toMatchObject({ arg: ["/p/a.ts", "/p/src/"] });
+      // The editor and the Project view show it near the top, not among the other groups.
+      const actions = (part: "top" | "rest") =>
+        menuGroupItems("editor", { paths: ["/p/a.ts"] }, part).flatMap((i) => ("action" in i ? [i.action] : []));
+      expect(actions("top")).toEqual(["agents.sendToAgent"]);
+      expect(actions("rest")).not.toContain("agents.sendToAgent");
     } finally {
       dispose();
     }

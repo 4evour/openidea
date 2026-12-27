@@ -74,7 +74,7 @@ const keywords = (s: TodoSettings) =>
 // What the backend's Unicode `\b` counts as a word character.
 const WORD = "[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Control}]";
 const WORD_START = new RegExp(`^${WORD}`, "u");
-const WORD_END = new RegExp(`${WORD}$`, "u");
+const WORD_END = new RegExp(`${WORD}(?=$)`, "u");
 // A mark at the end of a keyword belongs to what it follows: a letter, or an emoji (`⚠️` ends in U+FE0F).
 const KEYWORD_WORD_END = /[\p{Alphabetic}\p{Nd}\p{Pc}][\p{M}\p{Join_Control}]*$/u;
 
@@ -135,12 +135,12 @@ const INLINE_MARKER = /(?:^|\s)(?:\/\/|\/\*|<!--|#|--|\{-|\(\*)/;
 // whitespace or the keyword, which drops `${a}//${b}`, `url(//cdn`, `(//|#)` and `f(x)//2`, and only while the
 // comment is open, which drops `f(/* a */b)`.
 const GLUED_MARKER = /[;,(){}]\/\/(?:\s|$)|[;,({[]\/\*(?!.*?\*\/)(?:[\s*]|$)|><!--(?!.*?-->)/;
-// Template comments while open: Jinja/Twig/Django `{# #}`, Razor `@* *@`, JSP `<%-- --%>`, FreeMarker `<#-- -->`,
-// Blade `{{-- --}}`, ERB `<%# %>`. `{#` needs whitespace after it, which drops Svelte's `{#if`, shell's `${#TODO}`
-// and JS's `{#TODO = 1`, and no `{` before it (Handlebars `{{# `).
+// Template comments while open: Jinja/Twig/Django `{# #}`, Razor `@* *@`, JSP `<%-- --%>`, GSP `%{-- --}%`,
+// FreeMarker `<#-- -->`, Blade `{{-- --}}`, ERB `<%# %>`. `{#` needs whitespace after it, which drops Svelte's
+// `{#if`, shell's `${#TODO}` and JS's `{#TODO = 1`, and no `{` before it (Handlebars `{{# `).
 const TEMPLATE_MARKER =
-  /(?:^|[^{])\{#-?\s(?!.*?#\})|@\*(?=\s|$)(?!.*?\*@)|<%-?#(?=\s|$)(?!.*?%>)|<%--(?=\s|$)(?!.*?--%>)|<#--(?=\s|$)(?!.*?-->)|\{\{--(?=\s|$)(?!.*?--\}\})/;
-const TEMPLATE_END = /\s*(?:-?#\}|\*@|--\}\}|-{0,2}%>)\s*$/;
+  /(?:^|[^{])\{#-?\s(?!.*?#\})|@\*(?=\s|$)(?!.*?\*@)|<%-?#(?=\s|$)(?!.*?%>)|<%--(?=\s|$)(?!.*?--%>)|%\{--(?=\s|$)(?!.*?--\}%)|<#--(?=\s|$)(?!.*?-->)|\{\{--(?=\s|$)(?!.*?--\}\})/;
+const TEMPLATE_END = /\s*(?:-?#\}|\*@|--\}[}%]|-{0,2}%>)\s*$/;
 const LINE_START_MARKER = /^\s*(?:\*|;|%|"""|''')/;
 // A long line the backend truncated (ide-search line.rs, `textOffset > 0`) doesn't start at the real line
 // start, so neither rule can apply: any marker counts, a false positive rather than a missed TODO.

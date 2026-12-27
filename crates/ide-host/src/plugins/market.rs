@@ -210,6 +210,10 @@ fn read_index(url: &str) -> IdeResult<Index> {
             None => {
                 for e in &mut index.plugins {
                     e.download = resolve(&url, &e.download);
+                    e.screenshots = e.screenshots.take().and_then(|mut s| {
+                        s.download = resolve(&url, &s.download);
+                        reachable_from(&url, &s.download).then_some(s)
+                    });
                 }
                 // Judged here, against where this index was read: the address in use may be
                 // an index on this machine that moved to it.
@@ -399,13 +403,18 @@ impl PluginHost {
     /// marketplace has since pruned that version's asset) reads the marketplace
     /// again and tries once more from the fresh entry.
     pub fn download_market_plugin(&self, id: &str) -> IdeResult<PathBuf> {
+        self.download_market_version(id, None)
+    }
+
+    /// [`Self::download_market_plugin`] for `version`, or for the one offered.
+    pub fn download_market_version(&self, id: &str, version: Option<&str>) -> IdeResult<PathBuf> {
         let url = self.market_url().ok_or_else(|| IdeError::unavailable("no plugin marketplace is configured"))?;
         let cache = self.market.read().clone().ok_or_else(|| IdeError::unavailable("refresh the marketplace first"))?;
         let source = cache.source_url.as_deref();
         if source.is_some_and(|source| source != url.as_str()) {
             return Err(IdeError::unavailable("refresh the marketplace first"));
         }
-        let kept = Self::market_download_entry(&cache.index, id)?;
+        let kept = Self::market_download_entry(&cache.index, id, version)?;
         let error = match self.download_market_entry(&url, kept) {
             Err(e) if e.kind == ErrorKind::Unavailable => e,
             result => return result,
@@ -414,7 +423,7 @@ impl PluginHost {
         if let Some(source) = source
             && self.market_url().as_deref() == Some(source)
             && let Ok((refreshed, _)) = self.refresh_market_at(source)
-            && let Ok(fresh) = Self::market_download_entry(&refreshed.index, id)
+            && let Ok(fresh) = Self::market_download_entry(&refreshed.index, id, version)
             && (fresh.version != kept.version || fresh.download != kept.download)
             && self.market_url().as_deref() == Some(source)
         {
@@ -423,7 +432,20 @@ impl PluginHost {
         Err(error)
     }
 
-    fn market_download_entry<'a>(index: &'a Index, id: &str) -> IdeResult<&'a IndexEntry> {
+    pub(super) fn market_download_entry<'a>(
+        index: &'a Index,
+        id: &str,
+        version: Option<&str>,
+    ) -> IdeResult<&'a IndexEntry> {
+        if let Some(version) = version {
+            return index
+                .plugins
+                .iter()
+                .find(|e| {
+                    e.id == id && e.version == version && e.compatible() && index.revocation(id, version).is_none()
+                })
+                .ok_or_else(|| IdeError::not_found(format!("{id} {version} is no longer in the marketplace")));
+        }
         let (entry, compatible) = index
             .offered()
             .into_iter()
@@ -721,7 +743,7 @@ pub(super) fn read_signature(dir: &Path) -> Option<PackageSignature> {
 /// A mirror is a third party: when one fails, that failure is its own and the official host
 /// below still gets its turn. The official host is the last candidate, so its failure is the
 /// download's: returned as it is when nothing came before it, else with the mirrors' reasons.
-fn try_sources<T>(
+pub(super) fn try_sources<T>(
     candidates: &[mirror::Candidate],
     mut attempt: impl FnMut(usize, &mirror::Candidate) -> IdeResult<T>,
 ) -> IdeResult<(T, usize)> {

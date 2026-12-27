@@ -44,8 +44,7 @@ import {
 } from "@/editor/api";
 import { findChangedRanges } from "@/editor/core/cm/find";
 import { openExternalUrl } from "@/platform/openUrl";
-import { codeSoftWraps, whitespaceMarks } from "@/editor/core/cm/prefs";
-import { indentGuides } from "@/editor/core/cm/indentGuides";
+import { codeSoftWraps } from "@/editor/core/cm/prefs";
 import { useDocMeta } from "@/editor/core/model/document";
 import { unifiedChunkRows } from "./chunkRows";
 import { smoothScrollIntoView } from "@/editor/core/cm/smoothScroll";
@@ -79,6 +78,7 @@ import {
   changedLineGutters,
   chunkKind,
   diffOverview,
+  diffAppearance,
   diffBreadcrumbs,
   diffWords,
   documentTooltips,
@@ -95,6 +95,8 @@ import {
   diffDocument,
   exposeHunkButtons,
   hoverRevert,
+  APPLY_LEFT,
+  APPLY_RIGHT,
   hunkButtons,
   revertUnifiedChunk,
   unifiedRevertGutter,
@@ -1066,11 +1068,7 @@ function TwoPaneDiff({
   const breadcrumbsSlot = useMemo(() => new Compartment(), []);
   const breadcrumbsRef = useRef(opts.breadcrumbs);
   breadcrumbsRef.current = opts.breadcrumbs;
-  const appearance = [
-    opts.showWhitespaces ? whitespaceMarks({ leading: true, inner: true, trailing: true }) : [],
-    opts.showIndentGuides ? indentGuides : [],
-    opts.showLineNumbers ? [] : EditorView.editorAttributes.of({ class: "cm-diffHideLineNumbers" }),
-  ];
+  const appearance = diffAppearance(opts);
   const appearanceRef = useRef<Extension>(appearance);
   appearanceRef.current = appearance;
 
@@ -1294,20 +1292,17 @@ function TwoPaneDiff({
         ? null
         : aligned
           ? new PaddedPanes(syncScroll.current)
-          : new UnalignedPanes({
-              sync: syncScroll.current,
-              arrows: canReplaceA || canRevert ? { toA: canReplaceA, toB: canRevert, apply } : undefined,
-            });
-      // The source gutter scrolls with the padded pane, including when the working
-      // copy's gutter is occupied by inclusion checkboxes.
-      const alignedRevert =
-        !fit && aligned && canRevert
-          ? hunkButtons("a", (chunk) => ({
-              label: "Revert Change",
-              icon: "diff-arrow-right",
+          : new UnalignedPanes({ sync: syncScroll.current });
+      // The arrows sit in the gutter of the pane they copy from, so the bands between the panes
+      // stay clear and the working copy's gutter keeps its inclusion checkboxes.
+      const applyControls = (source: Side) =>
+        panes && (source === "a" ? canRevert : canReplaceA)
+          ? hunkButtons(source, (chunk) => ({
+              label: source === "b" ? APPLY_LEFT : canReplaceA ? APPLY_RIGHT : "Revert Change",
+              icon: source === "a" ? "diff-arrow-right" : "diff-arrow-left",
               run: () => {
                 const index = merge?.chunks.indexOf(chunk) ?? -1;
-                if (index >= 0) apply(index, "a");
+                if (index >= 0) apply(index, source);
               },
             }))
           : [];
@@ -1337,7 +1332,7 @@ function TwoPaneDiff({
             listener("a", false),
             keepEdits("a"),
             indexControls("a"),
-            alignedRevert,
+            applyControls("a"),
             canReplaceA ? hoverRevert((_v, i) => merge && applyChunk(merge, i, "b")) : [],
           ],
         },
@@ -1345,6 +1340,7 @@ function TwoPaneDiff({
           doc: textB,
           extensions: [
             indexControls("b"),
+            applyControls("b"),
             side(attached.b, editableB, "right", "b"),
             colours,
             fit ? [] : diffOverview("split"),
@@ -1357,7 +1353,7 @@ function TwoPaneDiff({
           ],
         },
         parent: host,
-        // Unaligned panes draw their arrows on their own divider.
+        // Panes that scroll themselves have the arrows in their gutters.
         revertControls: panes ? undefined : canRevert ? "a-to-b" : canReplaceA ? "b-to-a" : undefined,
         renderRevertControl:
           !panes && (canReplaceA || canRevert)

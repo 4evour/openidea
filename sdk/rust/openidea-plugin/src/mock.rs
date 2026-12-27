@@ -140,6 +140,7 @@ enum StartedFetch {
 
 #[derive(Default)]
 struct State {
+    input_method: Option<InputMethodSnapshot>,
     capabilities: Vec<String>,
     root: Option<String>,
     other_projects: Vec<String>,
@@ -243,6 +244,7 @@ struct State {
     font_decorations: BTreeMap<(String, String), Vec<FontDecoration>>,
     font_labels: BTreeMap<(String, String), Vec<FontInlineLabel>>,
     file_decorations: BTreeMap<(String, String), FileDecoration>,
+    editor_notices: BTreeMap<(String, String), EditorNotice>,
     file_notes: BTreeMap<(String, String), (String, Option<String>)>,
     file_icons: BTreeMap<(String, String), (String, Option<String>)>,
     revealed_ranges: Vec<Range>,
@@ -251,6 +253,7 @@ struct State {
     requests: Vec<HttpRequest>,
     websockets: BTreeMap<u64, WebSocketState>,
     next_websocket: u64,
+    program_states: BTreeMap<String, ProgramState>,
     processes: BTreeMap<String, ProcessHandler>,
     runs: Vec<ProcessRun>,
     /// The programs `start`ed, by handle id.
@@ -258,6 +261,8 @@ struct State {
     next_child: u64,
     refreshed: Vec<String>,
     line_marker_refreshes: Vec<(String, Option<String>)>,
+    tab_title_refreshes: Vec<(String, Option<String>)>,
+    inlay_hint_refreshes: Vec<(String, Option<String>)>,
     rendered_doc_refreshes: Vec<(String, Option<String>)>,
     project_view_refreshes: Vec<(String, Option<String>)>,
     project_view_selections: Vec<(String, String, bool)>,
@@ -303,6 +308,8 @@ struct State {
     lsp_document_symbols: BTreeMap<(String, String), Vec<SymbolInfo>>,
     mcp_stdio: Option<Vec<String>>,
     extension_points: BTreeMap<String, Vec<crate::Contribution>>,
+    plugin_apis: BTreeMap<(String, String), Result<String, Error>>,
+    plugin_api_calls: Vec<MockApiCall>,
     run_targets: BTreeMap<(String, String), crate::PluginRunTargetWithOverrides>,
     run_configurations: BTreeMap<String, crate::PluginRunConfiguration>,
     execution_configurations: BTreeMap<String, crate::PluginExecutionConfiguration>,
@@ -327,6 +334,15 @@ struct State {
     locale: Option<String>,
     appearance: Appearance,
     http_environments: BTreeMap<String, String>,
+}
+
+/// A call the plugin made to another plugin's API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockApiCall {
+    pub api: String,
+    pub method: String,
+    /// JSON, as the plugin passed it.
+    pub params: Option<String>,
 }
 
 /// What the plugin sent a language server.
@@ -556,6 +572,10 @@ impl MockHost {
     /// Tree decoration snapshots keyed by (set id, absolute path).
     pub fn file_decorations(&self) -> BTreeMap<(String, String), FileDecoration> {
         self.state.borrow().file_decorations.clone()
+    }
+    /// Current editor notices by (notice id, absolute path).
+    pub fn editor_notices(&self) -> BTreeMap<(String, String), EditorNotice> {
+        self.state.borrow().editor_notices.clone()
     }
     /// `(set, path)` → `(note, tooltip)` set with `set_file_note`.
     pub fn file_notes(&self) -> BTreeMap<(String, String), (String, Option<String>)> {
@@ -935,6 +955,16 @@ impl MockHost {
         self.state.borrow().line_marker_refreshes.clone()
     }
 
+    /// Project roots and optional paths passed to [`crate::Project::refresh_inlay_hints`], in order.
+    pub fn inlay_hint_refreshes(&self) -> Vec<(String, Option<String>)> {
+        self.state.borrow().inlay_hint_refreshes.clone()
+    }
+
+    /// Refresh requests recorded for editor tab titles.
+    pub fn tab_title_refreshes(&self) -> Vec<(String, Option<String>)> {
+        self.state.borrow().tab_title_refreshes.clone()
+    }
+
     /// Project roots and optional paths passed to [`crate::Project::refresh_rendered_docs`], in order.
     pub fn rendered_doc_refreshes(&self) -> Vec<(String, Option<String>)> {
         self.state.borrow().rendered_doc_refreshes.clone()
@@ -1221,6 +1251,19 @@ impl MockHost {
     pub fn language_server_notifications(&self) -> Vec<MockServerMessage> {
         self.state.borrow().lsp_notifications.clone()
     }
+    /// Makes another plugin answer `method` of its `api` with `answer` (JSON, or its error).
+    /// An API with no answer set is not installed: calls to it are not-found.
+    pub fn set_plugin_api(&self, api: &str, method: &str, answer: Result<&str, Error>) {
+        self.state.borrow_mut().plugin_apis.insert((api.into(), method.into()), answer.map(str::to_owned));
+    }
+    /// The calls the plugin made to other plugins' APIs, in order.
+    pub fn plugin_api_calls(&self) -> Vec<MockApiCall> {
+        self.state.borrow().plugin_api_calls.clone()
+    }
+    /// The open project, to call an [`ApiProvider`](crate::ApiProvider) as the IDE does.
+    pub fn project(&self) -> crate::Project {
+        self.invocation().project().expect("the mock has a project")
+    }
     /// Configures only argv discovery; the mock has no token or URL.
     pub fn set_mcp_stdio_command(&self, command: Option<Vec<String>>) {
         self.state.borrow_mut().mcp_stdio = command;
@@ -1335,6 +1378,11 @@ impl MockHost {
         self.state.borrow_mut().locale = Some(tag.into());
     }
 
+    /// Input source returned by the mock desktop; `None` by default.
+    pub fn set_input_method(&self, snapshot: Option<InputMethodSnapshot>) {
+        self.state.borrow_mut().input_method = snapshot;
+    }
+
     /// The appearance [`crate::host::appearance`] reports ([`Appearance::Light`] by default).
     pub fn set_appearance(&self, appearance: Appearance) {
         self.state.borrow_mut().appearance = appearance;
@@ -1374,6 +1422,19 @@ impl MockHost {
     /// Requests the plugin made, as sent (secrets filled in).
     pub fn requests(&self) -> Vec<HttpRequest> {
         self.state.borrow().requests.clone()
+    }
+
+    /// Sets a process grant for tests. A granted program defaults to Ready.
+    /// Register it with [`Self::on_process`] to simulate installation, then
+    /// queue the user's decision with [`Self::answer_next_prompt`].
+    pub fn set_program_state(&self, program: &str, state: ProgramState) {
+        let mut s = self.state.borrow_mut();
+        let cap = format!("process:{program}");
+        s.capabilities.retain(|c| c != &cap);
+        if state != ProgramState::NotGranted {
+            s.capabilities.push(cap);
+        }
+        s.program_states.insert(program.into(), state);
     }
 
     /// What running `process:<program>` does: `(args, stdin) → output`.
@@ -2369,8 +2430,18 @@ pub mod current {
         Ok(())
     }
 
+    pub fn project_refresh_tab_titles(p: &ProjectRes, path: Option<&str>) -> Result<(), Error> {
+        with(|s| s.tab_title_refreshes.push((p.root.clone(), path.map(str::to_owned))));
+        Ok(())
+    }
+
     pub fn project_refresh_rendered_docs(p: &ProjectRes, path: Option<&str>) -> Result<(), Error> {
         with(|s| s.rendered_doc_refreshes.push((p.root.clone(), path.map(str::to_owned))));
+        Ok(())
+    }
+
+    pub fn project_refresh_inlay_hints(p: &ProjectRes, path: Option<&str>) -> Result<(), Error> {
+        with(|s| s.inlay_hint_refreshes.push((p.root.clone(), path.map(str::to_owned))));
         Ok(())
     }
 
@@ -2813,6 +2884,45 @@ pub mod current {
             Ok(())
         })
     }
+    fn check_notice_id(s: &State, id: &str) -> Result<(), Error> {
+        require(s, "project.read")?;
+        if id.is_empty() || id.len() > 128 {
+            return Err(Error::Invalid("notice id must be 1-128 bytes".into()));
+        }
+        Ok(())
+    }
+    pub fn set_editor_notice(path: &str, id: &str, notice: &EditorNotice) -> Result<(), Error> {
+        with(|s| {
+            check_notice_id(s, id)?;
+            let path = decoration_path(s, path)?;
+            if notice.text.trim().is_empty()
+                || notice.text.chars().count() > 256
+                || notice.text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err(Error::Invalid("a notice is one non-empty line of at most 256 characters".into()));
+            }
+            check_card_actions(&notice.actions)?;
+            if notice.actions.len() > 3 || notice.actions.iter().any(|a| !s.declared_commands.contains(&a.command)) {
+                return Err(Error::Invalid("at most 3 actions with declared commands per notice".into()));
+            }
+            let key = (id.to_owned(), path);
+            let keys = s.editor_notices.keys().filter(|k| **k != key);
+            let ids: BTreeSet<_> = keys.clone().map(|(i, _)| i.as_str()).chain([id]).collect();
+            if ids.len() > 16 || keys.filter(|(_, p)| *p == key.1).count() >= 3 {
+                return Err(Error::Invalid("at most 16 notice ids and 3 notices per file".into()));
+            }
+            s.editor_notices.insert(key, notice.clone());
+            Ok(())
+        })
+    }
+    pub fn clear_editor_notice(path: Option<&str>, id: &str) -> Result<(), Error> {
+        with(|s| {
+            check_notice_id(s, id)?;
+            let path = path.map(|p| decoration_path(s, p)).transpose()?;
+            s.editor_notices.retain(|(i, p), _| i != id || path.as_ref().is_some_and(|file| p != file));
+            Ok(())
+        })
+    }
     pub fn set_file_note(path: &str, set: &str, note: &str, tooltip: Option<&str>) -> Result<(), Error> {
         with(|s| {
             require(s, "project.read")?;
@@ -3126,6 +3236,13 @@ pub mod current {
                 s.debounce_ms.insert(kind.to_owned(), ms);
             }
             Ok(())
+        })
+    }
+
+    pub fn current_input_method() -> Result<Option<InputMethodSnapshot>, Error> {
+        with(|s| {
+            require(s, "events.input")?;
+            Ok(s.input_method.clone())
         })
     }
 
@@ -3943,6 +4060,33 @@ pub mod current {
             let answer = s.lsp_responses.get(&(server.to_owned(), method.to_owned())).cloned();
             s.lsp_requests.push(message);
             answer.ok_or_else(|| Error::Failed(format!("{server}: method not found: {method}")))
+        })
+    }
+    pub fn plugin_api_call(
+        _project: &ProjectRes,
+        api: &str,
+        method: &str,
+        params: Option<&str>,
+    ) -> Result<String, Error> {
+        with(|s| {
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            if !s.plugin_apis.keys().any(|(known, _)| known == api) {
+                return Err(Error::NotFound(format!("{api} is not available")));
+            }
+            require(s, &format!("plugin:{api}"))?;
+            let answer = s
+                .plugin_apis
+                .get(&(api.to_owned(), method.to_owned()))
+                .cloned()
+                .ok_or_else(|| Error::NotFound(format!("{api} has no method {method}")))?;
+            s.plugin_api_calls.push(MockApiCall {
+                api: api.into(),
+                method: method.into(),
+                params: params.map(str::to_owned),
+            });
+            answer
         })
     }
     pub fn lsp_definition(project: &ProjectRes, path: &str, at: Position) -> Result<Vec<Location>, Error> {
@@ -4765,6 +4909,44 @@ pub mod current {
         Ok(())
     }
 
+    fn approval(s: &State, program: &str) -> ProgramState {
+        if require(s, &format!("process:{program}")).is_err() {
+            return ProgramState::NotGranted;
+        }
+        s.program_states.get(program).copied().unwrap_or(ProgramState::Ready)
+    }
+
+    pub fn program_state(program: &str, _cwd: Option<&ProjectRes>) -> Result<ProgramState, Error> {
+        Ok(with(|s| approval(s, program)))
+    }
+
+    pub fn approve_program(program: &str) -> Result<ProgramState, Error> {
+        with(|s| {
+            require(s, &format!("process:{program}"))?;
+            if approval(s, program) != ProgramState::NotApproved {
+                return Err(Error::Invalid(format!("process:{program} already has an approved executable")));
+            }
+            if !s.processes.contains_key(program) {
+                return Err(Error::NotFound(program.into()));
+            }
+            if s.answers.pop_front().flatten().is_none() {
+                return Err(Error::Cancelled);
+            }
+            s.program_states.insert(program.into(), ProgramState::Ready);
+            Ok(ProgramState::Ready)
+        })
+    }
+
+    fn require_program(s: &State, program: &str) -> Result<(), Error> {
+        match approval(s, program) {
+            ProgramState::Ready => Ok(()),
+            ProgramState::NotGranted | ProgramState::Changed => Err(Error::Denied(format!("process:{program}"))),
+            ProgramState::NotApproved => {
+                Err(Error::Failed(format!("process:{program}: use Reset executable in Settings › Plugins")))
+            }
+        }
+    }
+
     pub fn run_process(
         program: &str,
         args: &[String],
@@ -4772,7 +4954,7 @@ pub mod current {
         stdin: Option<&str>,
     ) -> Result<ProcessOutput, Error> {
         with(|s| {
-            require(s, &format!("process:{program}"))?;
+            require_program(s, program)?;
             s.runs.push(ProcessRun {
                 program: program.into(),
                 args: args.to_vec(),
@@ -4828,7 +5010,7 @@ pub mod current {
         stdin: Option<&str>,
     ) -> Result<ProcessOutput, Error> {
         with(|s| {
-            require(s, &format!("process:{}", cmd.program))?;
+            require_program(s, &cmd.program)?;
             command_env(cmd)?;
             s.runs.push(ProcessRun {
                 program: cmd.program.clone(),
@@ -4868,7 +5050,7 @@ pub mod current {
     /// Starts a [`Command`] and returns its handle (at most 8, as the host allows).
     pub fn start(cmd: &crate::host::Command, cwd: Option<&ProjectRes>) -> Result<ChildRes, Error> {
         with(|s| {
-            require(s, &format!("process:{}", cmd.program))?;
+            require_program(s, &cmd.program)?;
             command_env(cmd)?;
             if s.children.len() >= MAX_CHILDREN {
                 return Err(Error::Invalid(format!(
@@ -5403,6 +5585,29 @@ mod tests {
         assert_eq!(host::subscribe(EventKind::ActionPerformed), Err(Error::Denied("events.input".into())));
         assert_eq!(mock.invocation().project().unwrap().vcs_remotes(), Err(Error::Denied("vcs.read".into())));
         assert_eq!(host::copy_to_clipboard("x"), Err(Error::Denied("clipboard".into())));
+    }
+
+    #[test]
+    fn only_a_missing_pin_can_be_approved() {
+        let mock = MockHost::install().with_capabilities(&[]);
+        let cmd = host::Command::new("lint");
+        assert_eq!(host::program_state("lint", None), Ok(ProgramState::NotGranted));
+        assert!(matches!(host::approve_program("lint"), Err(Error::Denied(_))));
+        mock.set_program_state("lint", ProgramState::NotApproved);
+        assert!(matches!(host::approve_program("lint"), Err(Error::NotFound(_))));
+        mock.on_process("lint", |_, _| Ok(ProcessOutput::default()));
+        assert_eq!(host::program_state("lint", None), Ok(ProgramState::NotApproved));
+        assert!(matches!(host::start(&cmd, None), Err(Error::Failed(_))));
+        mock.answer_next_prompt(None);
+        assert_eq!(host::approve_program("lint"), Err(Error::Cancelled));
+        mock.answer_next_prompt(Some(&[]));
+        assert_eq!(host::approve_program("lint"), Ok(ProgramState::Ready));
+        assert_eq!(host::program_state("lint", None), Ok(ProgramState::Ready));
+        host::start(&cmd, None).unwrap();
+        mock.set_program_state("lint", ProgramState::Changed);
+        assert_eq!(host::program_state("lint", None), Ok(ProgramState::Changed));
+        assert!(matches!(host::approve_program("lint"), Err(Error::Invalid(_))));
+        assert!(matches!(host::run_command(&cmd, None, None), Err(Error::Denied(_))));
     }
 
     #[test]

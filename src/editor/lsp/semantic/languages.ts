@@ -7,6 +7,7 @@ import type { EditorState, Text } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import type { Tree } from "@lezer/common";
 import type { ContributedIntention } from "@/editor/api";
+import type { CodeAction } from "@/bindings";
 
 /** One decorated range; `source` says which parse-tree pass produced it. */
 export interface SemanticRange {
@@ -59,13 +60,14 @@ export interface LanguageSemantics {
    * `syntaxRanges` and `fallbackRanges` (without symbols), at least those of the nodes overlapping `windows`
    * (sorted line ranges), for a language whose ranges each depend only on their node, its line and the text up to
    * `rangesReach` before it: equal there to the whole-tree passes, so an edit recomputes the lines it touches
-   * instead of the whole file.
+   * instead of the whole file. `format` is `editor.docstringFormat`.
    */
   rangesIn?(
     tree: Tree,
     doc: Text,
     windows: ReadonlyArray<{ from: number; to: number }>,
     rainbow?: (name: string) => string,
+    format?: string,
   ): { syntax: SemanticRange[]; fallback: SemanticRange[] };
   /** With `rangesIn`: how far past an edit (in UTF-16 units) the edited text can change a range. */
   rangesReach?: number;
@@ -89,10 +91,22 @@ export interface LanguageSemantics {
   implementMethods?(view: EditorView): Promise<boolean>;
   /** Fallback for the Override Methods action when the server offers no code action. */
   overrideMethods?(view: EditorView): Promise<boolean>;
+  /** Range to ask the server about for Generate when the selection alone misses relevant actions. */
+  generateRange?(state: EditorState): GenerateRange | undefined;
   /** Generate (⌘N) entries when the server offers no code action (or beside its actions, see `generateWithServer`). */
   generate?(view: EditorView): GenerateEntry[];
   /** List the `generate` entries before the server's generate actions instead of only when it has none. */
   generateWithServer?: boolean;
+}
+
+/** A server action with an optional local step before applyCodeAction runs its edit. */
+export type GenerateAction = CodeAction & { run?: () => Promise<void> };
+
+export interface GenerateRange {
+  from: number;
+  to: number;
+  /** Adapt the server's generators to the original invocation site. */
+  prepare?(view: EditorView, actions: CodeAction[]): Promise<GenerateAction[]>;
 }
 
 /** A row of the Generate popup contributed by a language. */
@@ -122,10 +136,14 @@ const modules = {
   kotlin: () => import("./kotlin"),
   markdown: () => import("./markdown"),
   php: () => import("./php"),
+  properties: () => import("./properties"),
   python: () => import("./python"),
   razor: () => import("./razor"),
+  ruby: () => import("./ruby"),
   rust: () => import("./rust"),
   scala: () => import("./scala"),
+  shell: () => import("./shell"),
+  yaml: () => import("./yaml"),
 };
 const loaders: Record<string, keyof typeof modules> = {
   c: "cpp",
@@ -145,10 +163,14 @@ const loaders: Record<string, keyof typeof modules> = {
   kotlin: "kotlin",
   markdown: "markdown",
   php: "php",
+  properties: "properties",
   python: "python",
   razor: "razor",
+  ruby: "ruby",
   rust: "rust",
   scala: "scala",
+  shellscript: "shell",
+  yaml: "yaml",
 };
 const loading = new Map<string, Promise<void>>();
 const attempted = new Set<string>();
