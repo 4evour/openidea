@@ -1,0 +1,118 @@
+{
+  "startedAt": "2026-12-27T20:30:56.342Z",
+  "steps": [
+    {
+      "label": "welcome",
+      "ok": true
+    },
+    {
+      "label": "plugin-installed",
+      "dir": "installed:D:\\caches\\openidea\\verify-profile\\data\\ai.l0ng.openidea.dev.wd7e4e24380befb71\\plugins\\.downloads\\.tmpwYHLCh"
+    },
+    {
+      "label": "project-opened",
+      "ok": true
+    },
+    {
+      "label": "docked",
+      "messages": [
+        {
+          "text": "{\"message\":\"Cannot start openidea-embedded-agent: process:openidea-embedded-agent: `openidea-embedded-agent` was not found on PATH when this permission was allowed. Once installed, use Reset executabl",
+          "fromParent": true
+        }
+      ]
+    },
+    {
+      "label": "shot:01"
+    },
+    {
+      "label": "viewMode:浮动",
+      "picked": "clicked"
+    },
+    {
+      "label": "float",
+      "messages": [
+        {
+          "text": "{\"message\":\"Cannot start openidea-embedded-agent: process:openidea-embedded-agent: `openidea-embedded-agent` was not found on PATH when this permission was allowed. Once installed, use Reset executabl",
+          "fromParent": true
+        },
+        {
+          "text": "{\"message\":\"Cannot start openidea-embedded-agent: process:openidea-embedded-agent: `openidea-embedded-agent` was not found on PATH when this permission was allowed. Once installed, use Reset executabl",
+          "fromParent": true
+        }
+      ]
+    },
+    {
+      "label": "shot:02"
+    },
+    {
+      "label": "viewMode:窗口",
+      "picked": "clicked"
+    },
+    {
+      "label": "window",
+      "messages": [
+        {
+          "text": "{\"message\":\"Cannot start openidea-embedded-agent: process:openidea-embedded-agent: `openidea-embedded-agent` was not found on PATH when this permission was allowed. Once installed, use Reset executabl",
+          "fromParent": true
+        },
+        {
+          "text": "{\"message\":\"Cannot start openidea-embedded-agent: process:openidea-embedded-agent: `openidea-embedded-agent` was not found on PATH when this permission was allowed. Once installed, use Reset executabl",
+          "fromParent": true
+        }
+      ]
+    },
+    {
+      "label": "shot:03"
+    },
+    {
+      "label": "viewMode:停靠固定",
+      "picked": "clicked"
+    },
+    {
+      "label": "docked-again",
+      "messages": [
+        {
+          "text": "{\"message\":\"Cannot start openidea-embedded-agent: process:openidea-embedded-agent: `openidea-embedded-agent` was not found on PATH when this permission was allowed. Once installed, use Reset executabl",
+          "fromParent": true
+        }
+      ]
+    },
+    {
+      "label": "shot:04"
+    }
+  ],
+  "shots": [
+    {
+      "file": "01-docked.png",
+      "note": "docked Embedded after Refresh ports reply",
+      "url": "http://tauri.localhost/"
+    },
+    {
+      "file": "02-float.png",
+      "note": "Float Embedded after Refresh ports reply",
+      "url": "http://tauri.localhost/tool-window.html#float-1660127922"
+    },
+    {
+      "file": "03-window.png",
+      "note": "Window Embedded after Refresh ports reply",
+      "url": "http://tauri.localhost/tool-window.html#window-2805761981"
+    },
+    {
+      "file": "04-docked-again.png",
+      "note": "docked again after Refresh ports reply",
+      "url": "http://tauri.localhost/"
+    }
+  ],
+  "pid": 89668,
+  "dockedUrl": "http://openidea-plugin.localhost/wjsxgd.embedded/2e42ef0fa35827fc/web/workbench.html",
+  "floatUrl": "http://127.0.0.1:57166/c1f2d701ac614f299415d5cda73944e1/wjsxgd.embedded/2e42ef0fa35827fc/web/workbench.html",
+  "windowUrl": "http://127.0.0.1:57166/9c33bbc5b3df48e1bc59bd99c920776b/wjsxgd.embedded/2e42ef0fa35827fc/web/workbench.html",
+  "redockedUrl": "http://openidea-plugin.localhost/wjsxgd.embedded/2e42ef0fa35827fc/web/workbench.html",
+  "oldTokenAfterDock": {
+    "path": "/<token>/wjsxgd.embedded/2e42ef0fa35827fc/web/workbench.html",
+    "status": 404
+  },
+  "ok": true,
+  "finishedAt": "2026-12-27T20:31:35.431Z"
+}
