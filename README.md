@@ -30,3 +30,4 @@ Fresh isolated profile, Windows WebView2 debug build of this head, wjsxgd.embedd
 - verify-round2-result.json / verify-round2.out — full run result (ok true)
 
 Checks: every state and scenario got a `{tag:"openidea-view"}` reply from the parent; old Float token 404 after Dock Pinned; scenario A state `r2-state-…` + `r2-state-kept` preserved across disable and enable; scenario B Float token returned 200 before close, after close and after reload. `pnpm build` exit 0 and the two affected vitest files 28 passed on this head.
+`cargo test -p openidea --lib plugin_web -- --test-threads=1` on this head: 7 passed (r2-cargo-test-plugin-web.log). PR comment: r2-pr-comment.md.

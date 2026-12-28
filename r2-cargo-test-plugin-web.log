@@ -1,0 +1,45 @@
+warning: unused workspace dependency `ropey`
+  --> Cargo.toml:89:1
+   |
+89 | ropey = "1.6"
+   | ^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `ropey`
+warning: unused field `rust-version` in `workspace.package`
+  --> Cargo.toml:10:1
+   |
+10 | rust-version = "1.96"
+   | ^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.rust-version`
+warning: unused field `authors` in `workspace.package`
+  --> Cargo.toml:12:1
+   |
+12 | authors = ["OpenIDEA contributors"]
+   | ^^^^^^^
+   |
+help: consider removing the field `workspace.package.authors`
+warning: workspace (manifest) generated 3 warnings
+   Compiling tauri-plugin-mcp-bridge v0.13.2 (D:\worktrees\l0ng-ai__openidea\14271\vendor\tauri-plugin-mcp-bridge)
+warning: linker stderr: corrupt .drectve at end of def file
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `openidea` (build script) generated 1 warning
+   Compiling openidea v0.1.63 (D:\worktrees\l0ng-ai__openidea\14271\src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12m 45s
+     Running unittests src\lib.rs (D:\caches\cargo\target\l0ng-ai__openidea\debug\build\openidea/9a0c2a3cfc03a7e6\out\openidea_lib-9a0c2a3cfc03a7e6.exe)
+
+running 7 tests
+test plugin_web::tests::declared_frames_extend_only_frame_src ... ok
+test plugin_web::tests::loopback_serves_only_the_detached_view_with_its_token ... ok
+test plugin_web::tests::mutable_and_frame_pages_disable_immutable_caching ... ok
+test plugin_web::tests::non_html_assets_and_scripts_have_network_free_csp ... ok
+test plugin_web::tests::the_bridge_is_the_first_script ... ok
+test plugin_web::tests::the_frame_host_follows_the_workbench_frame ... ok
+test plugin_web::tests::the_mdx_frame_host_follows_sandbox_frame ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 319 filtered out; finished in 0.25s
+
